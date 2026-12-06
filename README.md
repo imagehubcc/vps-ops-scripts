@@ -87,7 +87,7 @@ curl -4 -fsS --noproxy '*' --max-time 15 https://www.cloudflare.com/cdn-cgi/trac
   curl -6 -fsSL --connect-timeout 10 --max-time 60 \
     https://raw.githubusercontent.com/imagehubcc/vps-ops-scripts/main/scripts/03-ubuntu-24.04-init/run.sh \
     -o "$script" &&
-  bash "$script" --ssh-port 827
+  bash "$script" --ssh-port 18227
 )
 ```
 
@@ -97,7 +97,7 @@ curl -4 -fsS --noproxy '*' --max-time 15 https://www.cloudflare.com/cdn-cgi/trac
 
 | 参数 | 用途 |
 | --- | --- |
-| `--ssh-port 827` | 设置目标 SSH 端口，默认 `827`。 |
+| `--ssh-port 18227` | 设置目标 SSH 端口，可换成 VPS 上未占用的端口。 |
 | `--allow 80/tcp --allow 443/tcp` | 放行已有服务需要的端口，每条规则写一个 `--allow`。 |
 | `--root-login ask\|keep\|password\|key-only` | 询问、保留、允许 root 密码登录，或让 root 仅使用密钥；默认交互时询问。 |
 | `--set-root-password` / `--keep-root-password` | 交互式设置新密码，或在密码模式下复用现有密码。 |
@@ -112,7 +112,7 @@ curl -4 -fsS --noproxy '*' --max-time 15 https://www.cloudflare.com/cdn-cgi/trac
 1. 保留原有会话，在第二个终端用新端口连接。使用实际 VPS 地址和有管理权限的登录账号。
 
    ```bash
-   ssh -p 827 root@YOUR_VPS_IP
+   ssh -p 18227 root@YOUR_VPS_IP
    ```
 
 2. 在新会话中执行确认。下列命令适用于普通管理员；root 可省略 `sudo --preserve-env=SSH_CONNECTION`。
