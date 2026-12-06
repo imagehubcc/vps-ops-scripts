@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
-sudo flock -n /run/lock/netplan-ipv6-dns.lock /usr/bin/python3 - <<'PY'
+set -euo pipefail
+runner=()
+if (( EUID != 0 )) && [[ ${1:-} != --check ]]; then
+  runner=(sudo)
+fi
+"${runner[@]}" /usr/bin/python3 - "$@" <<'PY'
+import argparse
 import copy
 import fnmatch
 import ipaddress
@@ -10,8 +16,6 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-
-import yaml
 
 DNS = ["2606:4700:4700::1111", "2606:4700:4700::1001"]
 NETPLAN = Path("/etc/netplan")
@@ -54,10 +58,62 @@ def write_atomic(path, data):
 
 
 def main():
+    parser = argparse.ArgumentParser(description="检查 IPv6 网络与 APT，按需修复 Netplan DNS。")
+    parser.add_argument("--check", action="store_true", help="只检测，跳过配置变更和 APT 更新")
+    args = parser.parse_args()
+    for command in ("ip", "curl", "apt"):
+        require(shutil.which(command), f"缺少命令：{command}")
+    distro = next(
+        (line[3:].strip().strip('"') for line in Path("/etc/os-release").read_text().splitlines()
+         if line.startswith("ID=")), "",
+    )
+    apt_hosts = {
+        "ubuntu": ("archive.ubuntu.com", "security.ubuntu.com"),
+        "debian": ("deb.debian.org", "security.debian.org"),
+    }.get(distro)
+    require(apt_hosts is not None, "目前支持 Ubuntu 和 Debian。")
     v4_routes = json.loads(run("ip", "-j", "-4", "route", "show", "default", capture=True))
-    v4_addresses = json.loads(run("ip", "-j", "-4", "addr", "show", "scope", "global", capture=True))
     v6_routes = json.loads(run("ip", "-j", "-6", "route", "show", "default", capture=True))
     links = {route["dev"] for route in v6_routes if route.get("dev")}
+    print("IPv4 默认出口：" + (", ".join(route.get("dev", "?") for route in v4_routes)
+                               if v4_routes else "无"), flush=True)
+    print("IPv6 默认出口：" + (", ".join(sorted(links)) if links else "无"), flush=True)
+    if shutil.which("resolvectl") and subprocess.run(
+        ["systemctl", "is-active", "--quiet", "systemd-resolved"]
+    ).returncode == 0:
+        run("resolvectl", "dns")
+    require(links, "未检测到 IPv6 默认路由。请先检查 VPS 的 IPv6 地址和网关。")
+    failed_hosts = []
+    for host in apt_hosts:
+        try:
+            peer = run("curl", "-6", "-sSI", "--noproxy", "*", "--connect-timeout", "4",
+                       "--max-time", "8", "-o", "/dev/null", "-w", "%{remote_ip}",
+                       f"https://{host}/", capture=True)
+            print(f"{host} IPv6 可达：{peer}", flush=True)
+        except subprocess.CalledProcessError:
+            failed_hosts.append(host)
+            print(f"{host} IPv6 探测失败。", flush=True)
+    if not failed_hosts:
+        if not args.check:
+            run("apt", "-o", "APT::Update::Error-Mode=any", "update")
+        print("IPv6 网络检测通过。", flush=True)
+        return
+    require(not args.check, "IPv6 探测未通过。")
+
+    import fcntl
+    lock = open("/run/netplan-ipv6-dns.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit("已有另一个网络修复进程在运行。")
+    require(shutil.which("netplan") and shutil.which("resolvectl"),
+            "自动修复需要 Netplan 和 systemd-resolved。")
+    run("systemctl", "is-active", "--quiet", "systemd-resolved")
+    try:
+        import yaml
+    except ModuleNotFoundError:
+        raise SystemExit("自动修复需要 python3-yaml。")
+    v4_addresses = json.loads(run("ip", "-j", "-4", "addr", "show", "scope", "global", capture=True))
     require(len(links) == 1 and not v4_routes and not any(
         link.get("addr_info") for link in v4_addresses
     ), "需要一个 IPv6 默认出口，且没有非本地 IPv4 地址或 IPv4 默认路由。")
@@ -188,7 +244,7 @@ def main():
             run("systemctl", "restart", "systemd-resolved", timeout=20)
         require(set(resolved_dns(iface)) == set(DNS) and set(resolved_dns()) == set(DNS),
                 "运行时 DNS 与预期不符，可能还有其他 DNS 配置来源。")
-        for host in ("archive.ubuntu.com", "security.ubuntu.com"):
+        for host in apt_hosts:
             print(host, run("getent", "ahostsv6", host, capture=True, timeout=15).splitlines()[0],
                   flush=True)
         run("systemctl", "stop", f"{unit}.timer")
