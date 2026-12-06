@@ -45,4 +45,28 @@
 )
 ```
 
-安装程序会校验固定版本的[独立 WARP 安装器](https://github.com/imagehubcc/warp-ipv4-egress/tree/8c1514370c8c9539ba2f74b7e2dfb5f5e1126260)。验证 IPv4 出口返回 `warp=on` 并核对原生 IPv6 默认路由后，才启用开机自启。重复执行会重新验证。管理员可以用 `systemctl status usque-warp` 查看状态，或用 `systemctl disable --now usque-warp` 关闭 WARP 和开机自启。
+安装程序会校验固定版本的[独立 WARP 安装器](https://github.com/imagehubcc/warp-ipv4-egress/tree/8c1514370c8c9539ba2f74b7e2dfb5f5e1126260)。验证 IPv4 出口返回 `warp=on` 并核对原生 IPv6 默认路由后，才启用开机自启。重复执行会重新验证。
+
+### WARP 服务管理
+
+在已安装 WARP 的 VPS 上执行。使用 root 登录时可省略 `sudo`。
+
+| 操作 | 命令 |
+| --- | --- |
+| 查看服务状态 | `systemctl status usque-warp --no-pager` |
+| 查看最近 50 行日志 | `sudo journalctl -u usque-warp -n 50 --no-pager` |
+| 实时查看日志 | `sudo journalctl -u usque-warp -f` |
+| 启动服务 | `sudo systemctl start usque-warp` |
+| 临时停止服务 | `sudo systemctl stop usque-warp` |
+| 重启服务 | `sudo systemctl restart usque-warp` |
+| 查看开机自启状态 | `systemctl is-enabled usque-warp` |
+| 启动服务并启用开机自启 | `sudo systemctl enable --now usque-warp` |
+| 停止服务并关闭开机自启 | `sudo systemctl disable --now usque-warp` |
+
+在纯 IPv6 VPS 上，停止服务会关闭 WARP 提供的 IPv4 出口。启动或重启后，可以用下面的命令复查。输出中的 `ip=` 是当前 IPv4 出口，`warp=on` 表示流量经过 WARP。
+
+```bash
+ip -4 route show default
+curl -4 -fsS --noproxy '*' --max-time 15 https://www.cloudflare.com/cdn-cgi/trace |
+  grep -E '^(ip|warp)='
+```
