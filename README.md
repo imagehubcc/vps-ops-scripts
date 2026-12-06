@@ -132,3 +132,5 @@ curl -4 -fsS --noproxy '*' --max-time 15 https://www.cloudflare.com/cdn-cgi/trac
    ```bash
    sudo bash /var/lib/vps-init/ssh-transition/runner.sh --rollback
    ```
+
+复制命令会自动删除下载的临时脚本。SSH 确认成功或回滚成功后，脚本会清理过渡目录、执行副本和临时备份。切换待确认或回滚失败时，过渡文件保留供恢复。

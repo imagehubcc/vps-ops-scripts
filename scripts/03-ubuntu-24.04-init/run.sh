@@ -52,7 +52,12 @@ backup_path() {
   printf '%s\n' "$path" >> "$state/files"
 }
 
+ensure_sshd_runtime() {
+  install -d -m 755 -o root -g root /run/sshd
+}
+
 reload_ssh() {
+  ensure_sshd_runtime
   "$sshd" -t
   if [[ $(<"$state/mode") == socket ]]; then
     systemctl daemon-reload
@@ -79,8 +84,8 @@ restore_ssh() {
   if [[ $(<"$state/ufw-enabled") == no ]]; then systemctl disable ufw.service; fi
   reload_ssh
   systemctl stop "$timer.timer" >/dev/null 2>&1 || true
-  mv -T -- "$state" "${state}.$(date +%s).rolled-back"
-  printf '%s\n' '已恢复原有 SSH 和 UFW 配置。'
+  rm -rf -- "$state"
+  printf '%s\n' '已恢复原有 SSH 和 UFW 配置，已清理过渡文件。'
 }
 
 check_listener() {
@@ -110,6 +115,7 @@ write_ports() {
     } > "$socket_conf"
     chmod 644 "$socket_conf"
   fi
+  ensure_sshd_runtime
   "$sshd" -t
   local expected effective root_settings
   expected=$(printf '%s\n' "$@" | sort -nu)
@@ -130,10 +136,11 @@ write_ports() {
   esac
 }
 
-configure_root_policy() {
+configure_root_policy() (
   local policy=$1 temp
   [[ $policy != keep ]] || return 0
   temp=$(mktemp)
+  trap 'rm -f -- "$temp"' EXIT
   sed '/^# BEGIN VPS-INIT ROOT$/,/^# END VPS-INIT ROOT$/d' "$main_config" > "$temp"
   {
     printf '\n%s\n' '# BEGIN VPS-INIT ROOT' 'Match User root'
@@ -145,8 +152,7 @@ configure_root_policy() {
     printf '%s\n' '# END VPS-INIT ROOT'
   } >> "$temp"
   cat "$temp" > "$main_config"
-  rm -f -- "$temp"
-}
+)
 
 journal_limit() {
   local requested=$1 path=$2 percent=$3 cap=$4 total mib
@@ -349,8 +355,8 @@ case ${1:-} in
       [[ -z $old_port ]] || ufw --force delete allow "$old_port/tcp"
     done < "$state/transient-rules"
     systemctl stop "$timer.timer"
-    mv -T -- "$state" "${state}.$(date +%s).confirmed"
-    printf 'SSH 切换已确认，当前监听端口 %s。\n' "$port"
+    rm -rf -- "$state"
+    printf 'SSH 切换已确认，当前监听端口 %s。已清理过渡文件。\n' "$port"
     ufw status verbose
     exit
     ;;
@@ -405,6 +411,7 @@ done
 [[ ! -L $managed && ! -L $socket_conf && ! -L $main_config ]] ||
   die '发现 SSH 配置符号链接。'
 [[ -x $sshd ]] || die '请先安装 openssh-server，并确认现有 SSH 可用。'
+ensure_sshd_runtime
 "$sshd" -t
 if systemctl is-active --quiet ssh.socket; then
   mode=socket
@@ -571,6 +578,8 @@ if [[ $swap_action != keep ]]; then
 fi
 
 install -d -m 700 "$state" "$state/original"
+transition_armed=no
+trap 'if [[ $transition_armed == no ]]; then rm -rf -- "$state"; fi' EXIT
 install -m 700 -- "$0" "$state/runner.sh"
 printf '%s\n' "$mode" > "$state/mode"
 printf '%s\n' "$port" > "$state/port"
@@ -607,8 +616,9 @@ for path in "${files[@]}"; do
   fi
 done
 
-systemd-run --quiet --unit="$timer" --on-active=10min --timer-property=AccuracySec=1s \
+systemd-run --quiet --collect --unit="$timer" --on-active=10min --timer-property=AccuracySec=1s \
   /bin/bash "$state/runner.sh" --rollback
+transition_armed=yes
 trap 'rc=$?; printf "SSH 切换失败。自动回滚已安排，也可以在控制台执行：bash %s/runner.sh --rollback\n" "$state" >&2; exit "$rc"' ERR
 
 for path in "${files[@]}"; do
