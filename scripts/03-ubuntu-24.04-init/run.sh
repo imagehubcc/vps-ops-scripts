@@ -101,6 +101,42 @@ wait_for_listener() {
   return 1
 }
 
+root_policy_matches() {
+  local settings
+  [[ $1 != keep ]] || return 0
+  settings=$("$sshd" -T -C user=root,host=localhost,addr=127.0.0.1) || return 1
+  case $1 in
+    password)
+      grep -Fxq 'permitrootlogin yes' <<< "$settings" &&
+        grep -Fxq 'passwordauthentication yes' <<< "$settings"
+      ;;
+    key-only)
+      grep -Eq '^permitrootlogin (prohibit-password|without-password)$' <<< "$settings" &&
+        grep -Fxq 'passwordauthentication no' <<< "$settings"
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+write_managed_config() {
+  local path=$1 mode_bits=$2 temp
+  [[ ! -L $path ]] || die "配置文件是符号链接：$path"
+  temp=$(mktemp) || die '无法创建配置暂存文件。'
+  config_changed=no
+  if ! cat > "$temp"; then
+    rm -f -- "$temp"
+    die "无法读取配置：$path"
+  fi
+  if ! cmp -s -- "$temp" "$path"; then
+    if ! install -m "$mode_bits" -- "$temp" "$path"; then
+      rm -f -- "$temp"
+      die "无法写入配置：$path"
+    fi
+    config_changed=yes
+  fi
+  rm -f -- "$temp"
+}
+
 write_ports() {
   local p mode
   mode=$(<"$state/mode")
@@ -117,23 +153,12 @@ write_ports() {
   fi
   ensure_sshd_runtime
   "$sshd" -t
-  local expected effective root_settings
+  local expected effective
   expected=$(printf '%s\n' "$@" | sort -nu)
   effective=$("$sshd" -T | awk '$1=="port" {print $2}' | sort -nu)
   [[ $expected == "$effective" ]] || die '现有 Include 配置仍声明了其他 SSH 端口。'
-  root_settings=$("$sshd" -T -C user=root,host=localhost,addr=127.0.0.1)
-  case $(<"$state/root-login") in
-    password)
-      grep -Fxq 'permitrootlogin yes' <<< "$root_settings" &&
-        grep -Fxq 'passwordauthentication yes' <<< "$root_settings" ||
-        die '现有 SSH 规则覆盖了 root 密码登录设置。'
-      ;;
-    key-only)
-      grep -Eq '^permitrootlogin (prohibit-password|without-password)$' <<< "$root_settings" &&
-        grep -Fxq 'passwordauthentication no' <<< "$root_settings" ||
-        die '现有 SSH 规则覆盖了 root 仅密钥登录设置。'
-      ;;
-  esac
+  root_policy_matches "$(<"$state/root-login")" ||
+    die '现有 SSH 规则覆盖了所选的 root 登录策略。'
 }
 
 configure_root_policy() (
@@ -495,12 +520,17 @@ if [[ $upgrade == yes ]]; then DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
 DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}"
 if [[ $autoremove == yes ]]; then DEBIAN_FRONTEND=noninteractive apt-get autoremove -y; fi
 
-timedatectl set-timezone Asia/Shanghai
+if [[ $(timedatectl show -p Timezone --value) != Asia/Shanghai ]]; then
+  timedatectl set-timezone Asia/Shanghai
+fi
 modprobe tcp_bbr 2>/dev/null || true
 if [[ " $(sysctl -n net.ipv4.tcp_available_congestion_control) " == *' bbr '* ]]; then
-  sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr
+  if [[ $(sysctl -n net.core.default_qdisc) != fq ||
+        $(sysctl -n net.ipv4.tcp_congestion_control) != bbr ]]; then
+    sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr
+  fi
   printf '%s\n' 'net.core.default_qdisc = fq' 'net.ipv4.tcp_congestion_control = bbr' \
-    > /etc/sysctl.d/99-vps-init-bbr.conf
+    | write_managed_config /etc/sysctl.d/99-vps-init-bbr.conf 644
   [[ $(sysctl -n net.ipv4.tcp_congestion_control) == bbr ]] || die 'BBR 验证失败。'
 else
   printf '%s\n' '当前内核未提供 BBR，本次跳过。' >&2
@@ -514,12 +544,13 @@ runtime_path=/run
 system_max=$(journal_limit "$system_max" "$system_path" 1 1024)
 runtime_max=$(journal_limit "$runtime_max" "$runtime_path" 5 128)
 printf 'journald 上限：持久 %s，运行时 %s\n' "$system_max" "$runtime_max"
-cat > /etc/systemd/journald.conf.d/zz-vps-init.conf <<JOURNAL
+write_managed_config /etc/systemd/journald.conf.d/zz-vps-init.conf 644 <<JOURNAL
 [Journal]
 SystemMaxUse=$system_max
 RuntimeMaxUse=$runtime_max
 ForwardToSyslog=no
 JOURNAL
+journal_changed=$config_changed
 journal_effective=$(systemd-analyze cat-config systemd/journald.conf | awk -F= '
   /^[[:space:]]*(SystemMaxUse|RuntimeMaxUse|ForwardToSyslog)[[:space:]]*=/ {
     key=$1; value=$2; gsub(/[[:space:]]/, "", key); gsub(/[[:space:]]/, "", value); current[key]=value
@@ -528,44 +559,56 @@ journal_effective=$(systemd-analyze cat-config systemd/journald.conf | awk -F= '
 ')
 [[ $journal_effective == "$system_max $runtime_max no" ]] ||
   die "journald 设置被其他配置覆盖，当前生效值：$journal_effective"
-printf '%s\n' '[Service]' 'Environment=EXTRA_OPTS=' \
-  > /etc/systemd/system/cron.service.d/90-vps-init.conf
+write_managed_config /etc/systemd/system/cron.service.d/90-vps-init.conf 644 <<'CRON'
+[Service]
+Environment=EXTRA_OPTS=
+CRON
+cron_changed=$config_changed
 cron_conf=/etc/rsyslog.d/30-vps-init-cron.conf
 if grep -Eq 'imjournal' /etc/rsyslog.conf ||
    grep -El '^[[:space:]]*(module\(load="imjournal"|\$ModLoad[[:space:]]+imjournal)' \
      /etc/rsyslog.d/*.conf 2>/dev/null | grep -Fvx "$cron_conf" | grep -q .; then
-  printf '%s\n' 'cron.*    /var/log/cron.log' > "$cron_conf"
+  write_managed_config "$cron_conf" 644 <<< 'cron.*    /var/log/cron.log'
 else
-  cat > "$cron_conf" <<'SYSLOG'
+  write_managed_config "$cron_conf" 644 <<'SYSLOG'
 module(load="imjournal" StateFile="vps-init-cron-journal.state" IgnorePreviousMessages="on")
 if ($syslogfacility-text == "cron") then {
   action(type="omfile" file="/var/log/cron.log" fileCreateMode="0640")
 }
 SYSLOG
 fi
-if ! rsyslogd -N1; then
+rsyslog_changed=$config_changed
+if [[ $rsyslog_changed == yes ]] && ! rsyslogd -N1; then
   mv -- "$cron_conf" "$cron_conf.disabled"
   die 'rsyslog 校验失败。已停用本次 cron 日志配置。'
 fi
-systemctl daemon-reload
-systemctl restart systemd-journald.service rsyslog.service cron.service
+if [[ $cron_changed == yes ]]; then systemctl daemon-reload; fi
+if [[ $journal_changed == yes ]]; then systemctl restart systemd-journald.service; fi
+if [[ $rsyslog_changed == yes || $journal_changed == yes ]]; then
+  systemctl restart rsyslog.service
+else
+  systemctl start rsyslog.service
+fi
+if [[ $cron_changed == yes ]]; then systemctl restart cron.service
+else systemctl start cron.service
+fi
 if [[ $security_updates == yes ]]; then
-  cat > /etc/apt/apt.conf.d/52-vps-init-security <<'APT'
+  write_managed_config /etc/apt/apt.conf.d/52-vps-init-security 644 <<'APT'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 APT
   systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
 fi
 if [[ $fail2ban == yes ]]; then
-  cat > /etc/fail2ban/jail.d/99-vps-init-sshd.local <<JAIL
+  write_managed_config /etc/fail2ban/jail.d/99-vps-init-sshd.local 644 <<JAIL
 [sshd]
 enabled = true
 backend = systemd
 port = $port
 JAIL
-  fail2ban-client -t
-  systemctl enable fail2ban.service
-  systemctl restart fail2ban.service
+  if [[ $config_changed == yes ]]; then fail2ban-client -t; fi
+  systemctl enable --now fail2ban.service
+  if [[ $config_changed == yes ]]; then systemctl reload-or-restart fail2ban.service; fi
 fi
 
 if [[ $swap_action != keep ]]; then
@@ -575,6 +618,23 @@ if [[ $swap_action != keep ]]; then
   [[ $swapfile == "$requested_swapfile" && $swap_action == "$requested_swap_action" ]] ||
     die 'Swap 布局在初始化期间发生变化，请重新检查。'
   change_swap
+fi
+
+ensure_sshd_runtime
+"$sshd" -t
+current_ports=$("$sshd" -T | awk '$1=="port" {print $2}' | sort -nu)
+current_rules=$(ufw show added)
+if [[ $current_ports == "$port" ]] && check_listener "$port" &&
+   root_policy_matches "$root_login" &&
+   ufw status | grep -Fxq 'Status: active' &&
+   grep -Fxq IPV6=yes /etc/default/ufw &&
+   grep -Eq "^ufw allow $port/tcp([[:space:]]|$)" <<< "$current_rules"; then
+  for entry in "${extra_rules[@]}"; do ufw allow "$entry"; done
+  systemctl enable ufw.service
+  printf 'SSH 端口 %s、root 登录策略和 UFW 已生效，无需重新确认。\n' "$port"
+  ufw status verbose
+  if [[ -r /proc/mdstat ]]; then cat /proc/mdstat; fi
+  exit 0
 fi
 
 install -d -m 700 "$state" "$state/original"
