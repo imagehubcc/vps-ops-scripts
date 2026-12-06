@@ -87,11 +87,15 @@ curl -4 -fsS --noproxy '*' --max-time 15 https://www.cloudflare.com/cdn-cgi/trac
   curl -6 -fsSL --connect-timeout 10 --max-time 60 \
     https://raw.githubusercontent.com/imagehubcc/vps-ops-scripts/main/scripts/03-ubuntu-24.04-init/run.sh \
     -o "$script" &&
-  bash "$script" --ssh-port 18227
+  bash "$script" --ssh-port 18227 --upgrade --autoremove --fail2ban
 )
 ```
 
 脚本会显示 root 密码状态和当前 SSH 登录策略，再询问是否启用 root 的 SSH 密码登录。如果选择启用，已有密码时可选择保留或更换，无可用密码时需设置。普通用户通过 `sudo` 提权。
+
+示例会先更新 APT 索引并升级系统软件包，再安装常用工具和 Fail2ban，随后清理 APT 标记的无用依赖。初始化还会启用 UFW、配置 BBR、设置时区为 `Asia/Shanghai`，并配置 journald 和 `/var/log/cron.log`。SSH 和 UFW 的切换按照 03.3 确认。
+
+脚本开始时会列出 Swap 的路径、类型、容量和用量，以及 `/etc/fstab` 中的开机挂载。交互运行时可选择保留、移除或重设大小。当前没有 Swap 时，可以选择创建或保持原样。自动调整适用于 `/etc/fstab` 直接挂载的单个常见 swapfile，创建或重设大小支持 ext4 和 XFS。分区、zram 和多 Swap 布局保留原样。调整大小前会先准备新文件，需要同时容纳新旧文件的磁盘空间。
 
 ### 03.2 常用参数
 
@@ -103,7 +107,8 @@ curl -4 -fsS --noproxy '*' --max-time 15 https://www.cloudflare.com/cdn-cgi/trac
 | `--set-root-password` / `--keep-root-password` | 交互式设置新密码，或在密码模式下复用现有密码。 |
 | `--journal-system-max 256M --journal-runtime-max 32M` | 自定义 journald 的两项上限。默认分别为所在文件系统的 1% 和 5%，上限分别为 1 GiB 和 128 MiB。 |
 | `--fail2ban` / `--security-updates` | 启用 SSH 登录失败防护或自动安全更新。 |
-| `--swap-gib 2` | 在受支持的文件系统上且没有活动 Swap 时创建 2 GiB。 |
+| `--swap-gib 2` | 创建 2 GiB Swap，或将支持的现有 swapfile 调整为 2 GiB。 |
+| `--swap-remove` / `--swap-keep` | 移除支持的 swapfile 及其开机挂载，或保留当前 Swap；两个选项都跳过交互选择。 |
 | `--upgrade` / `--autoremove` | 执行系统升级或清理 APT 标记的无用依赖。升级适合在 `screen` 中运行。 |
 | `--remove-netfilter-persistent` | 迁移或备份现有防火墙规则后，可显式卸载持久化 iptables 软件包。 |
 

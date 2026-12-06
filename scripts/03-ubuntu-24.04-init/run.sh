@@ -16,7 +16,9 @@ usage() {
 用法：bash ubuntu-24.04-vps-init.sh [选项]
   --ssh-port N                     新 SSH 端口，默认 827
   --allow PORT/tcp|PORT/udp        额外放行端口，可重复
-  --swap-gib N                     无现有 swap 时创建指定 GiB 的 swapfile
+  --swap-gib N                     创建或调整普通 swapfile 到指定 GiB
+  --swap-remove                    移除受支持的 swapfile 及其开机挂载
+  --swap-keep                      保留当前 Swap，跳过交互选择
   --upgrade                        安装更新，建议在 screen 中运行
   --autoremove                     清理 APT 标记的无用依赖
   --root-login ask|keep|password|key-only  默认在交互终端询问；非交互保留
@@ -157,6 +159,162 @@ journal_limit() {
   printf '%sM\n' "$mib"
 }
 
+select_swap() {
+  local size_rows active_paths boot_paths choice
+  printf '\n当前 Swap：\n'
+  size_rows=$(swapon --show=NAME,TYPE,SIZE,USED,PRIO)
+  if [[ -n $size_rows ]]; then printf '%s\n' "$size_rows"; else echo '无活动 Swap。'; fi
+  active_paths=$(swapon --noheadings --raw --show=NAME)
+  boot_paths=$(awk '!/^([[:space:]]*#|[[:space:]]*$)/ && $3 == "swap" {print $1}' /etc/fstab)
+  if [[ -n $boot_paths ]]; then printf '开机挂载（/etc/fstab）：\n%s\n' "$boot_paths"; fi
+
+  swapfile=
+  if [[ -z $active_paths && -z $boot_paths ]]; then
+    swapfile=/var/swap
+    if [[ -e $swapfile || -L $swapfile ]]; then swapfile=; fi
+  elif [[ -n $boot_paths && $boot_paths != *$'\n'* &&
+          ( -z $active_paths || $active_paths == "$boot_paths" ) ]]; then
+    case $boot_paths in
+      /swapfile|/swap.img|/var/swap)
+        if [[ -f $boot_paths && ! -L $boot_paths ]] &&
+           [[ $(blkid -p -s TYPE -o value -- "$boot_paths" 2>/dev/null) == swap ]] &&
+           [[ $(stat -c '%u:%h' -- "$boot_paths") == 0:1 ]]; then
+          swapfile=$boot_paths
+        fi
+        ;;
+    esac
+  fi
+  if [[ -z $swapfile ]]; then
+    [[ $swap_action == ask || $swap_action == keep ]] ||
+      die '当前 Swap 布局需要手动管理。'
+    echo '当前布局需要手动管理，保持原样。'
+    swap_action=keep
+    return
+  fi
+
+  if [[ $swap_action == ask ]]; then
+    swap_action=keep
+    if [[ -t 0 ]]; then
+      if [[ -f $swapfile ]]; then
+        read -r -p 'Swap 操作：[k] 保留（默认），[r] 调整大小，[d] 移除：' choice || choice=
+      else
+        read -r -p 'Swap 操作：[k] 保持无 Swap（默认），[r] 创建：' choice || choice=
+      fi
+      case ${choice,,} in
+        ''|k) ;;
+        r)
+          read -r -p '输入新的 Swap 大小（GiB）：' swap_gib
+          swap_action=resize
+          ;;
+        d) [[ -f $swapfile ]] || die '当前没有可移除的 Swap。'; swap_action=remove ;;
+        *) die '无法识别此 Swap 操作。' ;;
+      esac
+    fi
+  fi
+  if [[ $swap_action == resize ]]; then
+    [[ $swap_gib =~ ^[1-9][0-9]?$ ]] || die 'Swap 大小必须为 1–99 GiB。'
+  fi
+  if [[ $swap_action == remove && ! -f $swapfile ]]; then
+    echo '当前没有可移除的 Swap。'
+    swap_action=keep
+  fi
+}
+
+change_swap() (
+  local dir before_live used mem available
+  [[ -f /etc/fstab && ! -L /etc/fstab ]] || die '请先检查 /etc/fstab。'
+  dir=${swapfile%/*}
+  [[ -n $dir ]] || dir=/
+  before_live=$(swapon --noheadings --raw --show=NAME,USED --bytes)
+  used=$(awk -v path="$swapfile" '$1 == path {print $2}' <<< "$before_live")
+  if [[ -n $used ]]; then
+    mem=$(awk '$1 == "MemAvailable:" {print $2 * 1024}' /proc/meminfo)
+    awk -v used="$used" -v free="$mem" 'BEGIN {exit !(used <= free)}' ||
+      die '可用内存不足以停用当前 Swap，请先降低内存负载。'
+  fi
+
+  stage=$(mktemp -d "${dir%/}/.vps-init-swap.XXXXXXXX")
+  fstab_tmp=
+  old_off=no
+  new_installed=no
+  new_active=no
+  fstab_changed=no
+  done_ok=no
+  swap_cleanup() {
+    local result=$?
+    if [[ $done_ok == no ]]; then
+      if [[ $new_active == yes ]] && ! swapoff "$swapfile"; then
+        printf '无法停用新 Swap，保留当前文件和备份：%s\n' "$stage" >&2
+        return "$result"
+      fi
+      if [[ $new_installed == yes ]]; then
+        if [[ -e $stage/old ]]; then mv -T -- "$stage/old" "$swapfile" || return 1
+        else rm -f -- "$swapfile" || return 1
+        fi
+      fi
+      if [[ $fstab_changed == yes ]]; then
+        install -T -m "$(stat -c '%a' /etc/fstab)" "$stage/fstab" /etc/fstab || return 1
+      fi
+      if [[ $old_off == yes ]]; then swapon "$swapfile" || return 1; fi
+    fi
+    [[ -z $fstab_tmp ]] || rm -f -- "$fstab_tmp"
+    rm -rf -- "$stage"
+    return "$result"
+  }
+  trap swap_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  if [[ $swap_action == resize ]]; then
+    case $(findmnt -n -o FSTYPE -T "$dir") in
+      ext4|xfs) ;;
+      *) die '自动创建 swapfile 仅支持 ext4 或 XFS。' ;;
+    esac
+    if [[ -f $swapfile && $(stat -c '%s' -- "$swapfile") -eq $((swap_gib * 1073741824)) ]]; then
+      [[ -n $used ]] || swapon "$swapfile"
+      done_ok=yes
+      printf '现有 Swap 已是 %s GiB。\n' "$swap_gib"
+      exit
+    fi
+    available=$(df -Pm "$dir" | awk 'NR == 2 {print $4}')
+    (( available >= swap_gib * 1024 )) || die '磁盘空间不足，无法在保留旧 Swap 的同时准备新文件。'
+    dd if=/dev/zero of="$stage/new" bs=1M count="$((swap_gib * 1024))" status=progress
+    chmod 600 "$stage/new"
+    mkswap "$stage/new"
+  fi
+
+  if [[ $swap_action == remove || ! -f $swapfile ]]; then
+    cp -a -- /etc/fstab "$stage/fstab"
+    fstab_tmp=$(mktemp /etc/.vps-init-fstab.XXXXXXXX)
+    chmod --reference=/etc/fstab "$fstab_tmp"
+    chown --reference=/etc/fstab "$fstab_tmp"
+    awk -v path="$swapfile" '$1 != path || $3 != "swap"' /etc/fstab > "$fstab_tmp"
+    if [[ $swap_action == resize ]]; then
+      printf '%s none swap sw 0 0\n' "$swapfile" >> "$fstab_tmp"
+    fi
+  fi
+  if [[ -n $used ]]; then swapoff "$swapfile"; old_off=yes; fi
+  if [[ $swap_action == resize ]]; then
+    if [[ -f $swapfile ]]; then ln -- "$swapfile" "$stage/old"; fi
+    mv -T -- "$stage/new" "$swapfile"
+    new_installed=yes
+    swapon "$swapfile"
+    new_active=yes
+  fi
+  if [[ -n $fstab_tmp ]]; then
+    mv -T -- "$fstab_tmp" /etc/fstab
+    fstab_changed=yes
+    systemctl daemon-reload
+  fi
+  if [[ $swap_action == remove ]]; then
+    mv -T -- "$swapfile" "$stage/old"
+    new_installed=yes
+  fi
+  done_ok=yes
+  printf '\nSwap 操作完成，当前状态：\n'
+  swapon --show=NAME,TYPE,SIZE,USED,PRIO
+)
+
 case ${1:-} in
   --rollback) [[ $# -eq 1 ]] || die '参数有误。'; restore_ssh; exit ;;
   --apply-staged)
@@ -199,7 +357,8 @@ case ${1:-} in
 esac
 
 port=827
-swap_gib=0
+swap_gib=
+swap_action=ask
 upgrade=no
 autoremove=no
 root_login=ask
@@ -213,7 +372,9 @@ extra_rules=()
 while (( $# )); do
   case $1 in
     --ssh-port) [[ $# -ge 2 ]] || die '需要端口号。'; port=$2; shift ;;
-    --swap-gib) [[ $# -ge 2 ]] || die '需要 GiB 数。'; swap_gib=$2; shift ;;
+    --swap-gib) [[ $# -ge 2 ]] || die '需要 GiB 数。'; swap_gib=$2; swap_action=resize; shift ;;
+    --swap-remove) swap_action=remove ;;
+    --swap-keep) swap_action=keep ;;
     --allow) [[ $# -ge 2 ]] || die '需要 PORT/tcp 或 PORT/udp。'; extra_rules+=("$2"); shift ;;
     --upgrade) upgrade=yes ;;
     --autoremove) autoremove=yes ;;
@@ -231,7 +392,7 @@ while (( $# )); do
 done
 valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 )); }
 valid_port "$port" || die 'SSH 端口必须为 1–65535。'
-[[ $swap_gib =~ ^(0|[1-9][0-9]?)$ ]] || die 'Swap 大小必须为 0–99 GiB。'
+[[ -z $swap_gib || $swap_gib =~ ^[1-9][0-9]?$ ]] || die 'Swap 大小必须为 1–99 GiB。'
 [[ $root_login =~ ^(ask|keep|password|key-only)$ ]] || die '无效的 root 登录模式。'
 for size in "$system_max" "$runtime_max"; do
   [[ $size == auto || $size =~ ^[1-9][0-9]{0,5}[KMG]$ ]] || die "无效的日志上限：$size（示例 256M）。"
@@ -285,6 +446,7 @@ done
 if (( ${#installed_persistent[@]} )) && [[ $remove_persistent == no ]]; then
   die '发现持久化 iptables 规则。确认规则已迁移后，可加 --remove-netfilter-persistent。'
 fi
+select_swap
 root_status=$(passwd -S root | awk '{print $2}')
 printf 'root 密码状态：%s（P 有密码，L 锁定，NP 无密码）\n' "$root_status"
 "$sshd" -T -C user=root,host=localhost,addr=127.0.0.1 |
@@ -322,9 +484,9 @@ fi
 packages=(screen ufw vim curl git unzip wget speedtest-cli vnstat net-tools cron rsyslog)
 [[ $fail2ban == no ]] || packages+=(fail2ban)
 [[ $security_updates == no ]] || packages+=(unattended-upgrades)
-DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}"
 if [[ $upgrade == yes ]]; then DEBIAN_FRONTEND=noninteractive apt-get upgrade -y; fi
-if [[ $autoremove == yes ]]; then apt-get autoremove -y; fi
+DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}"
+if [[ $autoremove == yes ]]; then DEBIAN_FRONTEND=noninteractive apt-get autoremove -y; fi
 
 timedatectl set-timezone Asia/Shanghai
 modprobe tcp_bbr 2>/dev/null || true
@@ -399,32 +561,13 @@ JAIL
   systemctl restart fail2ban.service
 fi
 
-if (( swap_gib > 0 )); then
-  if [[ -n $(swapon --show=NAME --noheadings) ]]; then
-    printf '%s\n' '已有活动 swap，跳过创建。'
-  else
-    swapfile=/var/swap
-    [[ ! -e $swapfile && ! -L $swapfile ]] || die "已有 $swapfile，请检查后重试。"
-    case $(findmnt -n -o FSTYPE -T /var) in ext4|xfs) ;; *) die '自动创建 swapfile 仅支持 ext4 或 XFS。' ;; esac
-    available=$(df -Pm /var | awk 'NR==2 {print $4}')
-    (( available >= swap_gib*1024 + 256 )) || die 'Swap 所需磁盘空间不足。'
-    swap_tmp=$(mktemp /var/.vps-init-swap.XXXXXXXX)
-    if ! dd if=/dev/zero of="$swap_tmp" bs=1M count="$((swap_gib*1024))" status=progress ||
-       ! mkswap "$swap_tmp"; then
-      rm -f -- "$swap_tmp"
-      die 'Swap 文件创建失败。'
-    fi
-    mv -T -- "$swap_tmp" "$swapfile"
-    if ! swapon "$swapfile"; then
-      rm -f -- "$swapfile"
-      die 'Swap 启用失败。'
-    fi
-    if ! grep -Eq '^/var/swap[[:space:]]' /etc/fstab &&
-       ! printf '%s\n' '/var/swap none swap sw 0 0' >> /etc/fstab; then
-      if swapoff "$swapfile"; then rm -f -- "$swapfile"; fi
-      die '保存 Swap 开机挂载失败。'
-    fi
-  fi
+if [[ $swap_action != keep ]]; then
+  requested_swapfile=$swapfile
+  requested_swap_action=$swap_action
+  select_swap
+  [[ $swapfile == "$requested_swapfile" && $swap_action == "$requested_swap_action" ]] ||
+    die 'Swap 布局在初始化期间发生变化，请重新检查。'
+  change_swap
 fi
 
 install -d -m 700 "$state" "$state/original"
