@@ -1,6 +1,6 @@
 # VPS Ops Scripts
 
-用于多台 Linux VPS 的运维脚本集合。新建纯 IPv6 VPS 时，先执行 **01 网络检测与修复**，再执行 **02 WARP IPv4 出口**。第一步确认 IPv6、DNS 和软件源可用，第二步补齐访问 IPv4 站点的能力。完成这两步后，可以按需要执行后续运维脚本。
+用于多台 Linux VPS 的运维脚本集合。新建纯 IPv6 Ubuntu 24.04 VPS 时，按 **01 网络检测与修复 → 02 WARP IPv4 出口 → 03 Ubuntu 24.04 系统初始化** 的顺序执行。
 
 每项任务有独立目录。以后新增脚本时，将它放在 `scripts/<编号>-<任务名称>/` 下，并在这里补充用途、依赖和验证方式。
 
@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | [01 网络检测与修复](scripts/01-network-check-repair/run.sh) | 检查默认路由、软件源的 IPv6 连通性和 APT，按需修复静态 IPv4 DNS | Ubuntu / Debian；自动修复需要 Netplan、systemd-resolved 和 Python 3 YAML 模块 |
 | [02 WARP IPv4 出口](scripts/02-warp-ipv4-egress/install.sh) | 让应用直接访问 IPv4 站点，保留原生 IPv6 和 SSH 路由 | 有原生 IPv6 默认路由的 Linux VPS、systemd、可用的 TUN、x86_64 或 ARM64 |
+| [03 Ubuntu 24.04 系统初始化](scripts/03-ubuntu-24.04-init/run.sh) | 配置 SSH、UFW、BBR、时区和日志，安装常用工具 | Ubuntu 24.04 LTS，现有 SSH 和 APT 可用 |
 
 ## 01 网络检测与修复
 
@@ -72,3 +73,57 @@ ip -4 route show default
 curl -4 -fsS --noproxy '*' --max-time 15 https://www.cloudflare.com/cdn-cgi/trace |
   grep -E '^(ip|warp)='
 ```
+
+## 03 Ubuntu 24.04 系统初始化
+
+### 03.1 运行
+
+在 01、02 完成后，从 VPS 的交互式 SSH 终端执行。若服务商有云防火墙或安全组，先允许新 SSH 端口入站。脚本会保留现有 SSH 端口，等你登录新端口并确认后才关闭旧监听。
+
+```bash
+(
+  script=$(mktemp) || exit 1
+  trap 'rm -f -- "$script"' EXIT
+  curl -6 -fsSL --connect-timeout 10 --max-time 60 \
+    https://raw.githubusercontent.com/imagehubcc/vps-ops-scripts/main/scripts/03-ubuntu-24.04-init/run.sh \
+    -o "$script" &&
+  bash "$script" --ssh-port 827
+)
+```
+
+脚本会显示 root 密码状态和当前 SSH 登录策略，再询问是否启用 root 的 SSH 密码登录。如果选择启用，已有密码时可选择保留或更换，无可用密码时需设置。普通用户通过 `sudo` 提权。
+
+### 03.2 常用参数
+
+| 参数 | 用途 |
+| --- | --- |
+| `--ssh-port 827` | 设置目标 SSH 端口，默认 `827`。 |
+| `--allow 80/tcp --allow 443/tcp` | 放行已有服务需要的端口，每条规则写一个 `--allow`。 |
+| `--root-login ask\|keep\|password\|key-only` | 询问、保留、允许 root 密码登录，或让 root 仅使用密钥；默认交互时询问。 |
+| `--set-root-password` / `--keep-root-password` | 交互式设置新密码，或在密码模式下复用现有密码。 |
+| `--journal-system-max 256M --journal-runtime-max 32M` | 自定义 journald 的两项上限。默认分别为所在文件系统的 1% 和 5%，上限分别为 1 GiB 和 128 MiB。 |
+| `--fail2ban` / `--security-updates` | 启用 SSH 登录失败防护或自动安全更新。 |
+| `--swap-gib 2` | 在受支持的文件系统上且没有活动 Swap 时创建 2 GiB。 |
+| `--upgrade` / `--autoremove` | 执行系统升级或清理 APT 标记的无用依赖。升级适合在 `screen` 中运行。 |
+| `--remove-netfilter-persistent` | 迁移或备份现有防火墙规则后，可显式卸载持久化 iptables 软件包。 |
+
+### 03.3 确认新 SSH 端口或回滚
+
+1. 保留原有会话，在第二个终端用新端口连接。使用实际 VPS 地址和有管理权限的登录账号。
+
+   ```bash
+   ssh -p 827 root@YOUR_VPS_IP
+   ```
+
+2. 在新会话中执行确认。下列命令适用于普通管理员；root 可省略 `sudo --preserve-env=SSH_CONNECTION`。
+
+   ```bash
+   sudo --preserve-env=SSH_CONNECTION bash /var/lib/vps-init/ssh-transition/runner.sh --confirm
+   sudo journalctl -u vps-init-ssh-finalize -n 30 --no-pager
+   ```
+
+3. 若新端口连不上，从旧 SSH 会话或服务商控制台执行回滚。超过 10 分钟仍未确认时，也会自动恢复 SSH 和 UFW 配置。回滚范围是 SSH 和 UFW，软件安装和已经更换的 root 密码会保留。
+
+   ```bash
+   sudo bash /var/lib/vps-init/ssh-transition/runner.sh --rollback
+   ```
