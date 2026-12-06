@@ -32,6 +32,8 @@
 
 ## 02 WARP IPv4 出口
 
+### 02.1 安装
+
 在第一步通过后执行。需要 `curl`、`sha256sum`、iproute2、`unzip` 或 Python 3，以及到 Cloudflare 的 IPv6 UDP 443 连通性。普通用户可用 `sudo` 提权。首次安装会注册 WARP 设备并接受 [Cloudflare WARP 服务条款](https://developers.cloudflare.com/warp-client/legal/)。
 
 ```bash
@@ -47,7 +49,7 @@
 
 安装程序会校验固定版本的[独立 WARP 安装器](https://github.com/imagehubcc/warp-ipv4-egress/tree/8c1514370c8c9539ba2f74b7e2dfb5f5e1126260)。验证 IPv4 出口返回 `warp=on` 并核对原生 IPv6 默认路由后，才启用开机自启。重复执行会重新验证。
 
-### WARP 服务管理
+### 02.2 安装后查看与运维
 
 在已安装 WARP 的 VPS 上执行。使用 root 登录时可省略 `sudo`。
 
