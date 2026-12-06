@@ -13,13 +13,15 @@
 
 显示 IPv4 和 IPv6 默认出口及当前 DNS，通过 IPv6 探测发行版的软件源。网络正常时直接运行严格模式的 `apt update`。探测失败时，脚本只在能识别静态 Netplan DNS、服务器只有 IPv6 出站且上游 DNS 全是 IPv4 的情况下自动修复。需要 `ip`、`curl`、APT 和 Python 3。
 
-如果 VPS 因当前 DNS 配置而无法解析 GitHub Raw，先在能联网的电脑下载同一脚本，再传到 VPS 执行 `bash run.sh`。
+下面的命令用 Cloudflare 的 IPv6 地址直接连接 DNS over HTTPS，再解析 GitHub Raw。只要原生 IPv6 能访问这两个服务，即使 VPS 的系统 DNS 故障，也能先下载修复脚本。若 VPS 无法访问它们，可以从另一台电脑下载后传到 VPS，执行 `bash run.sh`。
 
 ```bash
 (
   script=$(mktemp) || exit 1
   trap 'rm -f -- "$script"' EXIT
-  curl -6 -fsSL --connect-timeout 10 --max-time 60 \
+  curl -6 -fsSL --noproxy '*' --connect-timeout 10 --max-time 60 \
+    --doh-url https://cloudflare-dns.com/dns-query \
+    --resolve 'cloudflare-dns.com:443:[2606:4700:4700::1111],[2606:4700:4700::1001]' \
     https://raw.githubusercontent.com/imagehubcc/vps-ops-scripts/main/scripts/01-network-check-repair/run.sh \
     -o "$script" &&
   bash "$script"
