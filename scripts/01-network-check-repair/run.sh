@@ -15,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 DNS = ["2606:4700:4700::1111", "2606:4700:4700::1001"]
@@ -45,6 +46,39 @@ def ipv4(address):
         return ipaddress.ip_address(address).version == 4
     except ValueError:
         return False
+
+
+def verify_dns(iface, hosts, resolv):
+    stub_path = Path("/run/systemd/resolve/stub-resolv.conf")
+    uses_stub = resolv.resolve() == stub_path
+    stub_addresses = {"nameserver 127.0.0.53", "nameserver 127.0.0.54"}
+    restarted = False
+    for attempt in range(1, 7):
+        try:
+            if uses_stub and not stub_addresses.intersection(resolv.read_text().splitlines()):
+                raise RuntimeError("系统 DNS stub 尚未恢复。")
+            if set(resolved_dns(iface)) != set(DNS):
+                raise RuntimeError("出口网卡的运行时 DNS 与预期不符。")
+            answers = {
+                host: run("getent", "ahostsv6", host, capture=True, timeout=5).splitlines()[0]
+                for host in hosts
+            }
+        except (OSError, RuntimeError, IndexError, subprocess.CalledProcessError,
+                subprocess.TimeoutExpired) as error:
+            print(f"DNS 验证第 {attempt} 次未通过：{error}", flush=True)
+            if uses_stub and not restarted:
+                print("重启 systemd-resolved，等待网卡和解析服务恢复。", flush=True)
+                run("systemctl", "restart", "systemd-resolved", timeout=20)
+                restarted = True
+            if attempt < 6:
+                time.sleep(2)
+            continue
+        for host, answer in answers.items():
+            print(host, answer, flush=True)
+        return
+    run("resolvectl", "dns")
+    run("ip", "-6", "addr", "show", "dev", iface)
+    raise SystemExit("DNS 在验证时限内未恢复。")
 
 
 def write_atomic(path, data):
@@ -239,14 +273,7 @@ def main():
         require(yaml.safe_load(run("netplan", "get", capture=True)) == expected,
                 "实际配置合并后与预期不符。")
         run("netplan", "apply", timeout=45)
-        if (resolv.resolve() == Path("/run/systemd/resolve/stub-resolv.conf")
-                and "nameserver 127.0.0.53" not in resolv.read_text().splitlines()):
-            run("systemctl", "restart", "systemd-resolved", timeout=20)
-        require(set(resolved_dns(iface)) == set(DNS) and set(resolved_dns()) == set(DNS),
-                "运行时 DNS 与预期不符，可能还有其他 DNS 配置来源。")
-        for host in apt_hosts:
-            print(host, run("getent", "ahostsv6", host, capture=True, timeout=15).splitlines()[0],
-                  flush=True)
+        verify_dns(iface, apt_hosts, resolv)
         run("systemctl", "stop", f"{unit}.timer")
     except (Exception, SystemExit):
         print(f"DNS 验证未通过，正在回滚。备份保留在 {backup}", flush=True)
