@@ -95,6 +95,8 @@ curl -4 -fsS --noproxy '*' --max-time 15 https://www.cloudflare.com/cdn-cgi/trac
 
 每次运行都会刷新 APT 索引并检查常用工具，再按选择执行升级和清理。初始化还会启用 UFW、配置 BBR、设置时区为 `Asia/Shanghai`，并配置 journald 和 `/var/log/cron.log`。脚本会报告各项操作的结果。首次启用 UFW、调整 SSH 端口或修改 SSH 登录策略后，如脚本提示确认，请按 03.3 操作。
 
+选择升级软件包后，脚本会检查 `fwupd.service`。只有服务处于失败状态、且最近一次启动日志明确显示 `libfwupd version … does not match daemon …` 时，才会报告版本冲突并询问是否修复，默认跳过。确认后，脚本从 Ubuntu 官方 `noble-updates` 定向升级 `fwupd` 及所需依赖，禁止 APT 移除软件包，并重启服务验证。非交互运行时只提示手动修复方式。
+
 脚本开始时会列出 Swap 的路径、类型、容量和用量，以及 `/etc/fstab` 中的开机挂载。交互运行时可选择保留、移除或重设大小。当前没有 Swap 时，可以选择创建或保持原样。自动调整适用于 `/etc/fstab` 直接挂载的单个常见 swapfile，创建或重设大小支持 ext4 和 XFS。分区、zram 和多 Swap 布局保留原样。调整大小前会先准备新文件，需要同时容纳新旧文件的磁盘空间。
 
 重复运行时，保留当前 SSH 端口、认证策略和 Swap 即可。如果当前 SSH、认证和 UFW 已符合设置，脚本会跳过 SSH 切换及二次确认。日志和 Fail2ban 配置只有发生变化才会重新加载相应服务。由脚本管理的 Fail2ban SSH 防护会在确认切换后跟随新端口。

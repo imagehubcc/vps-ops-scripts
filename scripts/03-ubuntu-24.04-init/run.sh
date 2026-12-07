@@ -134,6 +134,36 @@ wait_for_listener() {
   return 1
 }
 
+check_fwupd_after_upgrade() {
+  local pid started journal mismatch
+  systemctl is-failed --quiet fwupd.service || return 0
+  pid=$(systemctl show --property=ExecMainPID --value fwupd.service) || return 0
+  started=$(TZ=UTC systemctl show --property=ExecMainStartTimestamp --value fwupd.service) || return 0
+  [[ $pid =~ ^[1-9][0-9]*$ && -n $started ]] || return 0
+
+  # Match only the last daemon process, in case the journal has older failures.
+  journal=$(journalctl --boot --since="$started" --no-pager --output=cat \
+    _SYSTEMD_UNIT=fwupd.service "_PID=$pid") || return 0
+  mismatch=$(grep -m1 -E 'libfwupd version [^[:space:]]+ does not match daemon [^[:space:]]+' <<< "$journal") ||
+    return 0
+
+  note "检测到 fwupd 版本不匹配。$mismatch"
+  if [[ ! -t 0 ]]; then
+    note '可在终端运行 sudo apt-get --no-remove install fwupd/noble-updates，然后重启 fwupd.service。'
+    return 0
+  fi
+  if ! ask_yes '是否从 Ubuntu 官方 noble-updates 定向升级 fwupd 并验证服务？' no; then
+    note '已跳过 fwupd 修复。'
+    return 0
+  fi
+  if DEBIAN_FRONTEND=noninteractive apt-get -y --no-remove install fwupd/noble-updates &&
+     systemctl restart fwupd.service && systemctl is-active --quiet fwupd.service; then
+    note 'fwupd 修复成功，服务已运行。'
+  else
+    printf '%s\n' 'fwupd 修复未通过。可运行 journalctl -u fwupd.service -n 40 --no-pager 查看日志。' >&2
+  fi
+}
+
 root_policy_matches() {
   local settings
   [[ $1 != keep ]] || return 0
@@ -639,6 +669,7 @@ if [[ $autoremove == yes ]]; then
 else
   note '已跳过 APT 无用依赖清理。'
 fi
+if [[ $upgrade == yes ]]; then check_fwupd_after_upgrade; fi
 
 if [[ $(timedatectl show -p Timezone --value) != Asia/Shanghai ]]; then
   timedatectl set-timezone Asia/Shanghai
