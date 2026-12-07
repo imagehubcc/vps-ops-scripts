@@ -78,7 +78,7 @@ curl -4 -fsS --noproxy '*' --max-time 15 https://www.cloudflare.com/cdn-cgi/trac
 
 ### 03.1 运行
 
-从 Ubuntu 24.04 VPS 的交互式 SSH 终端执行。GitHub Raw 和 APT 可达即可，可以使用 VPS 自带的 IPv4 或 IPv6 出站。若服务商有云防火墙或安全组，先允许新 SSH 端口入站。脚本会保留现有 SSH 端口，等你登录新端口并确认后才关闭旧监听。
+从 Ubuntu 24.04 VPS 的交互式 SSH 终端执行。GitHub Raw 和 APT 可通过 IPv4 或 IPv6 访问即可，已有可用网络时可直接运行 03。若服务商有云防火墙或安全组，先允许新 SSH 端口入站。
 
 ```bash
 (
@@ -87,23 +87,24 @@ curl -4 -fsS --noproxy '*' --max-time 15 https://www.cloudflare.com/cdn-cgi/trac
   curl -fsSL --connect-timeout 10 --max-time 60 \
     https://raw.githubusercontent.com/imagehubcc/vps-ops-scripts/main/scripts/03-ubuntu-24.04-init/run.sh \
     -o "$script" &&
-  bash "$script" --ssh-port 18227 --upgrade --autoremove --fail2ban
+  bash "$script"
 )
 ```
 
-脚本会显示 root 密码状态和当前 SSH 登录策略，再询问是否启用 root 的 SSH 密码登录。如果选择启用，已有密码时可选择保留或更换，无可用密码时需设置。普通用户通过 `sudo` 提权。
+直接回车使用方括号中的大写选项。默认保留 SSH 端口、root 登录策略和 Swap，启用 Fail2ban，跳过软件包升级、无用依赖清理和自动安全更新。可输入多个额外放行端口，用空格分隔，例如 `80/tcp 443/tcp`。脚本会显示 root 密码状态和当前 SSH 登录策略。如果选择启用 root SSH 密码登录，已有密码时可选择保留或更换，无可用密码时需设置。普通用户通过 `sudo` 提权。
 
-示例会先更新 APT 索引并升级系统软件包，再安装常用工具和 Fail2ban，随后清理 APT 标记的无用依赖。初始化还会启用 UFW、配置 BBR、设置时区为 `Asia/Shanghai`，并配置 journald 和 `/var/log/cron.log`。SSH 和 UFW 的切换按照 03.3 确认。
+每次运行都会刷新 APT 索引并检查常用工具，再按选择执行升级和清理。初始化还会启用 UFW、配置 BBR、设置时区为 `Asia/Shanghai`，并配置 journald 和 `/var/log/cron.log`。脚本会报告各项操作的结果。首次启用 UFW、调整 SSH 端口或修改 SSH 登录策略后，如脚本提示确认，请按 03.3 操作。
 
 脚本开始时会列出 Swap 的路径、类型、容量和用量，以及 `/etc/fstab` 中的开机挂载。交互运行时可选择保留、移除或重设大小。当前没有 Swap 时，可以选择创建或保持原样。自动调整适用于 `/etc/fstab` 直接挂载的单个常见 swapfile，创建或重设大小支持 ext4 和 XFS。分区、zram 和多 Swap 布局保留原样。调整大小前会先准备新文件，需要同时容纳新旧文件的磁盘空间。
 
-重复运行时，使用当前 SSH 端口，并在询问时保留认证策略和 Swap，或传入 `--root-login keep --swap-keep`。如果当前 SSH、认证和 UFW 已符合设置，脚本会跳过 SSH 切换及二次确认。日志和 Fail2ban 配置只有发生变化才会重新加载相应服务。APT 刷新与所选的升级、清理等操作仍会执行。
+重复运行时，保留当前 SSH 端口、认证策略和 Swap 即可。如果当前 SSH、认证和 UFW 已符合设置，脚本会跳过 SSH 切换及二次确认。日志和 Fail2ban 配置只有发生变化才会重新加载相应服务。由脚本管理的 Fail2ban SSH 防护会在确认切换后跟随新端口。
 
 ### 03.2 常用参数
 
 | 参数 | 用途 |
 | --- | --- |
 | `--ssh-port 18227` | 设置目标 SSH 端口，可换成 VPS 上未占用的端口。 |
+| `--remove-old-ssh-rules` / `--keep-old-ssh-rules` | 确认切换后移除或保留已有的旧端口普通 TCP 放行。传参时默认清理此前由 03 管理的 SSH 端口对应规则。 |
 | `--allow 80/tcp --allow 443/tcp` | 放行已有服务需要的端口，每条规则写一个 `--allow`。 |
 | `--root-login ask\|keep\|password\|key-only` | 询问、保留、允许 root 密码登录，或让 root 仅使用密钥；默认交互时询问。 |
 | `--set-root-password` / `--keep-root-password` | 交互式设置新密码，或在密码模式下复用现有密码。 |
@@ -127,9 +128,12 @@ curl -4 -fsS --noproxy '*' --max-time 15 https://www.cloudflare.com/cdn-cgi/trac
    ```bash
    sudo --preserve-env=SSH_CONNECTION bash /var/lib/vps-init/ssh-transition/runner.sh --confirm
    sudo journalctl -u vps-init-ssh-finalize -n 30 --no-pager
+   sudo ufw status
    ```
 
-3. 若新端口连不上，从旧 SSH 会话或服务商控制台执行回滚。超过 10 分钟仍未确认时，也会自动恢复 SSH 和 UFW 配置。回滚范围是 SSH 和 UFW，软件安装和已经更换的 root 密码会保留。
+   新端口确认后，脚本会关闭退役的 SSH 监听。交互选择清理时，会移除旧端口的普通 TCP 放行（IPv4 和 IPv6）。指定来源、端口范围、应用配置和 UDP 等规则会保留。仍需用旧端口承载其他 TCP 服务时，可选择保留规则，或把该端口填入额外放行项。
+
+3. 若新端口连不上，从旧 SSH 会话或服务商控制台执行回滚。超过 10 分钟仍未确认时，也会自动恢复 SSH、UFW 和本次调整的 Fail2ban SSH 配置。软件安装和已经更换的 root 密码会保留。
 
    ```bash
    sudo bash /var/lib/vps-init/ssh-transition/runner.sh --rollback

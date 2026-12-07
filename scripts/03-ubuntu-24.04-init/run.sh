@@ -8,13 +8,39 @@ timer=vps-init-ssh-rollback
 managed=/etc/ssh/sshd_config.d/00-vps-init.conf
 socket_conf=/etc/systemd/system/ssh.socket.d/99-vps-init.conf
 main_config=/etc/ssh/sshd_config
+fail2ban_config=/etc/fail2ban/jail.d/99-vps-init-sshd.local
 sshd=/usr/sbin/sshd
 die() { printf '错误：%s\n' "$*" >&2; exit 1; }
+note() { printf '\n[03] %s\n' "$*"; }
+
+ask_yes() {
+  local answer suffix='[y/N]'
+  [[ $2 != yes ]] || suffix='[Y/n]'
+  while true; do
+    read -r -p "$1 $suffix " answer || die '交互输入已结束。'
+    case ${answer,,} in
+      y|yes) return 0 ;;
+      n|no) return 1 ;;
+      '') [[ $2 == yes ]]; return $? ;;
+      *) printf '%s\n' '请输入 y 或 n，也可以回车使用默认值。' ;;
+    esac
+  done
+}
+
+contains_port() {
+  local target=$1 candidate
+  shift
+  for candidate in "$@"; do [[ $candidate != "$target" ]] || return 0; done
+  return 1
+}
 
 usage() {
   cat <<'HELP'
 用法：bash ubuntu-24.04-vps-init.sh [选项]
-  --ssh-port N                     新 SSH 端口，默认 827
+  无参数时，在交互终端选择 SSH、APT、Fail2ban 和 Swap 操作。
+  --ssh-port N                     新 SSH 端口；省略时保留当前端口
+  --remove-old-ssh-rules           确认后移除旧 SSH 端口的普通 TCP 放行
+  --keep-old-ssh-rules             保留已有的旧端口放行规则
   --allow PORT/tcp|PORT/udp        额外放行端口，可重复
   --swap-gib N                     创建或调整普通 swapfile 到指定 GiB
   --swap-remove                    移除受支持的 swapfile 及其开机挂载
@@ -35,6 +61,9 @@ HELP
 }
 
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then usage; exit 0; fi
+if [[ $# -eq 0 && ! -t 0 ]]; then
+  die '无参数运行需要交互终端，请先下载脚本，再用 bash 执行脚本文件。'
+fi
 if (( EUID != 0 )); then exec sudo --preserve-env=SSH_CONNECTION bash "$0" "$@"; fi
 . /etc/os-release
 [[ $ID == ubuntu && $VERSION_ID == 24.04 ]] || die '此脚本适用于 Ubuntu 24.04 LTS。'
@@ -83,6 +112,10 @@ restore_ssh() {
   [[ $ufw_was_active == no ]] || ufw reload
   if [[ $(<"$state/ufw-enabled") == no ]]; then systemctl disable ufw.service; fi
   reload_ssh
+  if grep -Fxq "$fail2ban_config" "$state/files" &&
+     systemctl is-active --quiet fail2ban.service; then
+    systemctl reload-or-restart fail2ban.service
+  fi
   systemctl stop "$timer.timer" >/dev/null 2>&1 || true
   rm -rf -- "$state"
   printf '%s\n' '已恢复原有 SSH 和 UFW 配置，已清理过渡文件。'
@@ -135,6 +168,21 @@ write_managed_config() {
     config_changed=yes
   fi
   rm -f -- "$temp"
+}
+
+configure_fail2ban() {
+  local ports
+  ports=$(IFS=,; printf '%s' "$*")
+  write_managed_config "$fail2ban_config" 644 <<JAIL
+[sshd]
+enabled = true
+backend = systemd
+port = $ports
+JAIL
+  if [[ $config_changed == yes ]]; then fail2ban-client -t; fi
+  systemctl enable --now fail2ban.service
+  if [[ $config_changed == yes ]]; then systemctl reload-or-restart fail2ban.service; fi
+  note "Fail2ban 已启用，SSH 防护端口：$ports。"
 }
 
 write_ports() {
@@ -342,7 +390,11 @@ change_swap() (
     new_installed=yes
   fi
   done_ok=yes
-  printf '\nSwap 操作完成，当前状态：\n'
+  if [[ $swap_action == remove ]]; then
+    note "已移除 Swap 文件及其开机挂载：$swapfile。"
+  else
+    note "已启用 ${swap_gib} GiB Swap，开机自动挂载：$swapfile。"
+  fi
   swapon --show=NAME,TYPE,SIZE,USED,PRIO
 )
 
@@ -367,27 +419,41 @@ case ${1:-} in
     ;;
   --finalize)
     [[ $# -eq 1 && -f $state/ready && ${INVOCATION_ID:-} ]] || die '未发现待完成的切换。'
-    port=$(<"$state/port")
-    write_ports "$port"
+    mapfile -t final_ports < "$state/final-ports"
+    write_ports "${final_ports[@]}"
     reload_ssh
-    wait_for_listener "$port" || die '新端口不可用，等待定时恢复。'
+    for final_port in "${final_ports[@]}"; do
+      wait_for_listener "$final_port" || die "SSH 端口 $final_port 不可用，等待定时恢复。"
+    done
     while IFS= read -r old_port; do
-      if [[ $old_port != "$port" ]] && check_listener "$old_port"; then
+      if ! contains_port "$old_port" "${final_ports[@]}" && check_listener "$old_port"; then
         die "旧端口 $old_port 仍在监听，等待定时恢复。"
       fi
     done < "$state/old-ports"
     while IFS= read -r old_port; do
-      [[ -z $old_port ]] || ufw --force delete allow "$old_port/tcp"
-    done < "$state/transient-rules"
+      [[ -n $old_port ]] || continue
+      ufw --force delete allow "$old_port/tcp"
+      updated_rules=$(ufw show added)
+      if grep -Eq "^ufw allow $old_port/tcp([[:space:]]|$)" <<< "$updated_rules"; then
+        die "旧端口 $old_port 的 TCP 放行未清理，等待定时恢复。"
+      fi
+      note "已移除旧 SSH 端口 $old_port/tcp 的 UFW 放行。"
+    done < "$state/retire-rules"
+    if [[ -f $state/update-fail2ban ]]; then
+      configure_fail2ban "${final_ports[@]}"
+    fi
     systemctl stop "$timer.timer"
     rm -rf -- "$state"
-    printf 'SSH 切换已确认，当前监听端口 %s。已清理过渡文件。\n' "$port"
+    printf 'SSH 切换已确认，当前监听端口：%s。已清理过渡文件。\n' "${final_ports[*]}"
     ufw status verbose
     exit
     ;;
 esac
 
-port=827
+interactive_setup=no
+if [[ $# -eq 0 ]]; then interactive_setup=yes; fi
+port=
+retire_old_rules=auto
 swap_gib=
 swap_action=ask
 upgrade=no
@@ -403,6 +469,8 @@ extra_rules=()
 while (( $# )); do
   case $1 in
     --ssh-port) [[ $# -ge 2 ]] || die '需要端口号。'; port=$2; shift ;;
+    --remove-old-ssh-rules) retire_old_rules=yes ;;
+    --keep-old-ssh-rules) retire_old_rules=no ;;
     --swap-gib) [[ $# -ge 2 ]] || die '需要 GiB 数。'; swap_gib=$2; swap_action=resize; shift ;;
     --swap-remove) swap_action=remove ;;
     --swap-keep) swap_action=keep ;;
@@ -422,7 +490,7 @@ while (( $# )); do
   shift
 done
 valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 )); }
-valid_port "$port" || die 'SSH 端口必须为 1–65535。'
+[[ -z $port ]] || valid_port "$port" || die 'SSH 端口必须为 1–65535。'
 [[ -z $swap_gib || $swap_gib =~ ^[1-9][0-9]?$ ]] || die 'Swap 大小必须为 1–99 GiB。'
 [[ $root_login =~ ^(ask|keep|password|key-only)$ ]] || die '无效的 root 登录模式。'
 for size in "$system_max" "$runtime_max"; do
@@ -447,6 +515,7 @@ else
 fi
 
 mapfile -t old_ports < <("$sshd" -T | awk '$1=="port" {print $2}' | sort -nu)
+(( ${#old_ports[@]} )) || die '无法识别当前 SSH 端口。'
 read -r _ _ _ connection_port <<< "${SSH_CONNECTION:-}"
 if [[ -n $connection_port ]] && ! printf '%s\n' "${old_ports[@]}" | grep -Fxq "$connection_port"; then
   die '当前连接端口与 sshd 配置不一致，请先检查 ssh.socket 或 SSH 转发配置。'
@@ -454,6 +523,36 @@ fi
 for p in "${old_ports[@]}"; do
   check_listener "$p" || die "现有 SSH 端口 $p 与运行时监听不一致。"
 done
+note "检测到 SSH 当前端口：${old_ports[*]}（$mode 模式）。"
+if [[ $interactive_setup == yes ]]; then
+  if ask_yes '是否修改 SSH 端口？' no; then
+    read -r -p '输入新 SSH 端口（1–65535）：' port
+    valid_port "$port" || die 'SSH 端口必须为 1–65535。'
+    retire_old_rules=no
+    if ask_yes '确认新端口后，是否移除退役 SSH 端口的普通 UFW TCP 放行？' yes; then
+      retire_old_rules=yes
+    fi
+  fi
+  if ask_yes '是否升级已安装的软件包？' no; then upgrade=yes; fi
+  if ask_yes '是否清理 APT 标记的无用依赖？' no; then autoremove=yes; fi
+  if ask_yes '是否安装并启用 Fail2ban？' yes; then fail2ban=yes; fi
+  if ask_yes '是否启用自动安全更新？' no; then security_updates=yes; fi
+  read -r -a extra_rules -p '需要额外放行的端口（例如 80/tcp 443/tcp，回车跳过）：' || extra_rules=()
+  for entry in "${extra_rules[@]}"; do
+    [[ $entry =~ ^([0-9]+)/(tcp|udp)$ ]] && valid_port "${BASH_REMATCH[1]}" ||
+      die "无效的防火墙规则：$entry"
+  done
+fi
+if [[ -z $port ]]; then
+  final_ports=("${old_ports[@]}")
+  port=${connection_port:-${old_ports[0]}}
+else
+  final_ports=("$port")
+fi
+managed_old_ports=()
+if [[ -f $managed && ! -L $managed ]]; then
+  mapfile -t managed_old_ports < <(awk 'tolower($1)=="port" {print $2}' "$managed")
+fi
 if ! printf '%s\n' "${old_ports[@]}" | grep -Fxq "$port" && check_listener "$port"; then
   die "目标端口 $port 已被占用。"
 fi
@@ -476,7 +575,12 @@ for pkg in iptables-persistent netfilter-persistent; do
   fi
 done
 if (( ${#installed_persistent[@]} )) && [[ $remove_persistent == no ]]; then
-  die '发现持久化 iptables 规则。确认规则已迁移后，可加 --remove-netfilter-persistent。'
+  if [[ $interactive_setup == yes ]] &&
+     ask_yes '检测到持久化 iptables。确认规则已迁移，是否备份并卸载其服务？' no; then
+    remove_persistent=yes
+  else
+    die '发现持久化 iptables 规则。确认规则已迁移后，可加 --remove-netfilter-persistent。'
+  fi
 fi
 select_swap
 root_status=$(passwd -S root | awk '{print $2}')
@@ -502,26 +606,45 @@ if [[ $password_action == set ]]; then
   [[ -t 0 ]] || die '设置 root 密码需要交互式终端。'
   passwd root
   root_status=$(passwd -S root | awk '{print $2}')
+  note 'root 密码已更新。'
 fi
 [[ $root_login != password || $root_status == P ]] || die 'root 没有可用密码。'
 
+note '正在刷新 APT 软件包索引。'
 apt-get -o APT::Update::Error-Mode=any update
+note 'APT 软件包索引已刷新。'
 if (( ${#installed_persistent[@]} )); then
   install -d -m 700 /var/lib/vps-init
   if [[ -d /etc/iptables ]]; then
     cp -a -- /etc/iptables "/var/lib/vps-init/iptables.$(date +%s)"
   fi
   apt-get remove -y "${installed_persistent[@]}"
+  note '旧的 iptables 持久化软件包已卸载。'
 fi
 packages=(screen ufw vim curl git unzip wget speedtest-cli vnstat net-tools cron rsyslog)
 [[ $fail2ban == no ]] || packages+=(fail2ban)
 [[ $security_updates == no ]] || packages+=(unattended-upgrades)
-if [[ $upgrade == yes ]]; then DEBIAN_FRONTEND=noninteractive apt-get upgrade -y; fi
+if [[ $upgrade == yes ]]; then
+  note '正在升级已安装的软件包。'
+  DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
+  note '软件包升级完成。'
+else
+  note '已跳过软件包升级。'
+fi
 DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}"
-if [[ $autoremove == yes ]]; then DEBIAN_FRONTEND=noninteractive apt-get autoremove -y; fi
+note '所选软件包已就绪。'
+if [[ $autoremove == yes ]]; then
+  DEBIAN_FRONTEND=noninteractive apt-get autoremove -y
+  note 'APT 无用依赖清理完成。'
+else
+  note '已跳过 APT 无用依赖清理。'
+fi
 
 if [[ $(timedatectl show -p Timezone --value) != Asia/Shanghai ]]; then
   timedatectl set-timezone Asia/Shanghai
+  note '时区已设置为 Asia/Shanghai。'
+else
+  note '当前时区为 Asia/Shanghai。'
 fi
 modprobe tcp_bbr 2>/dev/null || true
 if [[ " $(sysctl -n net.ipv4.tcp_available_congestion_control) " == *' bbr '* ]]; then
@@ -532,6 +655,7 @@ if [[ " $(sysctl -n net.ipv4.tcp_available_congestion_control) " == *' bbr '* ]]
   printf '%s\n' 'net.core.default_qdisc = fq' 'net.ipv4.tcp_congestion_control = bbr' \
     | write_managed_config /etc/sysctl.d/99-vps-init-bbr.conf 644
   [[ $(sysctl -n net.ipv4.tcp_congestion_control) == bbr ]] || die 'BBR 验证失败。'
+  note 'BBR 与 fq 已启用，配置已持久化。'
 else
   printf '%s\n' '当前内核未提供 BBR，本次跳过。' >&2
 fi
@@ -543,7 +667,6 @@ runtime_path=/run
 [[ ! -d /run/log/journal ]] || runtime_path=/run/log/journal
 system_max=$(journal_limit "$system_max" "$system_path" 1 1024)
 runtime_max=$(journal_limit "$runtime_max" "$runtime_path" 5 128)
-printf 'journald 上限：持久 %s，运行时 %s\n' "$system_max" "$runtime_max"
 write_managed_config /etc/systemd/journald.conf.d/zz-vps-init.conf 644 <<JOURNAL
 [Journal]
 SystemMaxUse=$system_max
@@ -592,23 +715,18 @@ fi
 if [[ $cron_changed == yes ]]; then systemctl restart cron.service
 else systemctl start cron.service
 fi
+note "日志配置已应用。journald 持久上限 $system_max，运行时上限 $runtime_max；Cron 日志写入 /var/log/cron.log。"
 if [[ $security_updates == yes ]]; then
   write_managed_config /etc/apt/apt.conf.d/52-vps-init-security 644 <<'APT'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 APT
   systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
+  note 'APT 自动安全更新已启用。'
 fi
-if [[ $fail2ban == yes ]]; then
-  write_managed_config /etc/fail2ban/jail.d/99-vps-init-sshd.local 644 <<JAIL
-[sshd]
-enabled = true
-backend = systemd
-port = $port
-JAIL
-  if [[ $config_changed == yes ]]; then fail2ban-client -t; fi
-  systemctl enable --now fail2ban.service
-  if [[ $config_changed == yes ]]; then systemctl reload-or-restart fail2ban.service; fi
+if [[ -f $fail2ban_config ]] &&
+   ! printf '%s\n' "${final_ports[@]}" | cmp -s - <(printf '%s\n' "${old_ports[@]}"); then
+  fail2ban=yes
 fi
 
 if [[ $swap_action != keep ]]; then
@@ -618,20 +736,28 @@ if [[ $swap_action != keep ]]; then
   [[ $swapfile == "$requested_swapfile" && $swap_action == "$requested_swap_action" ]] ||
     die 'Swap 布局在初始化期间发生变化，请重新检查。'
   change_swap
+else
+  note '已保留当前 Swap 配置。'
 fi
 
 ensure_sshd_runtime
 "$sshd" -t
 current_ports=$("$sshd" -T | awk '$1=="port" {print $2}' | sort -nu)
 current_rules=$(ufw show added)
-if [[ $current_ports == "$port" ]] && check_listener "$port" &&
+all_final_ready=yes
+for p in "${final_ports[@]}"; do
+  if ! check_listener "$p" || ! grep -Eq "^ufw allow $p/tcp([[:space:]]|$)" <<< "$current_rules"; then
+    all_final_ready=no
+  fi
+done
+if [[ $current_ports == "$(printf '%s\n' "${final_ports[@]}" | sort -nu)" && $all_final_ready == yes ]] &&
    root_policy_matches "$root_login" &&
    ufw status | grep -Fxq 'Status: active' &&
-   grep -Fxq IPV6=yes /etc/default/ufw &&
-   grep -Eq "^ufw allow $port/tcp([[:space:]]|$)" <<< "$current_rules"; then
+   grep -Fxq IPV6=yes /etc/default/ufw; then
   for entry in "${extra_rules[@]}"; do ufw allow "$entry"; done
   systemctl enable ufw.service
-  printf 'SSH 端口 %s、root 登录策略和 UFW 已生效，无需重新确认。\n' "$port"
+  if [[ $fail2ban == yes ]]; then configure_fail2ban "${final_ports[@]}"; fi
+  note "初始化完成。SSH 端口 ${final_ports[*]}、root 登录策略和 UFW 已生效，无需重新确认。"
   ufw status verbose
   if [[ -r /proc/mdstat ]]; then cat /proc/mdstat; fi
   exit 0
@@ -645,9 +771,10 @@ printf '%s\n' "$mode" > "$state/mode"
 printf '%s\n' "$port" > "$state/port"
 printf '%s\n' "$root_login" > "$state/root-login"
 printf '%s\n' "${old_ports[@]}" > "$state/old-ports"
+printf '%s\n' "${final_ports[@]}" > "$state/final-ports"
 printf '%s\n' "${SSH_CONNECTION:-}" > "$state/session"
 : > "$state/files"
-: > "$state/transient-rules"
+: > "$state/retire-rules"
 if ufw status | grep -Fxq 'Status: active'; then
   echo yes > "$state/ufw-active"
 else
@@ -661,6 +788,10 @@ fi
 mkdir -p /etc/ssh/sshd_config.d
 [[ $mode != socket ]] || mkdir -p /etc/systemd/system/ssh.socket.d
 backup_path "$managed"
+if [[ $fail2ban == yes ]]; then
+  backup_path "$fail2ban_config"
+  touch "$state/update-fail2ban"
+fi
 [[ $root_login == keep ]] || backup_path "$main_config"
 [[ $mode != socket ]] || backup_path "$socket_conf"
 for path in /etc/default/ufw /etc/ufw/ufw.conf /etc/ufw/user.rules /etc/ufw/user6.rules; do
@@ -688,22 +819,30 @@ for path in "${files[@]}"; do
   fi
 done
 configure_root_policy "$root_login"
-mapfile -t staged_ports < <(printf '%s\n' "${old_ports[@]}" "$port" | sort -nu)
+mapfile -t staged_ports < <(printf '%s\n' "${old_ports[@]}" "${final_ports[@]}" | sort -nu)
 write_ports "${staged_ports[@]}"
 sed -i -E 's/^[[:space:]]*IPV6=.*/IPV6=yes/' /etc/default/ufw
 grep -Fxq IPV6=yes /etc/default/ufw || printf '\nIPV6=yes\n' >> /etc/default/ufw
 existing_rules=$(ufw show added)
 for p in "${staged_ports[@]}"; do
-  if ! grep -Eq "^ufw allow $p/tcp([[:space:]]|$)" <<< "$existing_rules"; then
+  known_rule=no
+  if grep -Eq "^ufw allow $p/tcp([[:space:]]|$)" <<< "$existing_rules"; then
+    known_rule=yes
+  else
     ufw allow "$p/tcp"
-    if [[ $p != "$port" ]] && ! printf '%s\n' "${extra_rules[@]}" | grep -Fxq "$p/tcp"; then
-      printf '%s\n' "$p" >> "$state/transient-rules"
-    fi
+  fi
+  if ! contains_port "$p" "${final_ports[@]}" &&
+     ! printf '%s\n' "${extra_rules[@]}" | grep -Fxq "$p/tcp" &&
+     { [[ $known_rule == no || $retire_old_rules == yes ]] ||
+       { [[ $retire_old_rules == auto ]] && contains_port "$p" "${managed_old_ports[@]}"; }; }; then
+    printf '%s\n' "$p" >> "$state/retire-rules"
   fi
 done
 for entry in "${extra_rules[@]}"; do ufw allow "$entry"; done
 ufw --force enable
 systemctl enable ufw.service
+note "UFW 已启用并设置为开机加载。确认前保留的 SSH 端口：${staged_ports[*]}。"
+if [[ $fail2ban == yes ]]; then note '确认 SSH 后将启用或更新 Fail2ban 的 SSH 防护。'; fi
 touch "$state/ready"
 printf '\n请保留当前 SSH 会话。十分钟内用第二个终端登录新端口 %s。\n' "$port"
 printf '新会话中执行：bash %s/runner.sh --confirm\n' "$state"
