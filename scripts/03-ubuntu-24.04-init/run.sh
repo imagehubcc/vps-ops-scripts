@@ -45,7 +45,7 @@ usage() {
   --swap-gib N                     创建或调整普通 swapfile 到指定 GiB
   --swap-remove                    移除受支持的 swapfile 及其开机挂载
   --swap-keep                      保留当前 Swap，跳过交互选择
-  --upgrade                        安装更新，建议在 screen 中运行
+  --upgrade                        完整升级当前 Ubuntu 版本的软件包（含内核）
   --autoremove                     清理 APT 标记的无用依赖
   --root-login ask|keep|password|key-only  默认在交互终端询问；非交互保留
   --set-root-password               交互式设置或更换 root 密码
@@ -563,7 +563,7 @@ if [[ $interactive_setup == yes ]]; then
       retire_old_rules=yes
     fi
   fi
-  if ask_yes '是否升级已安装的软件包？' no; then upgrade=yes; fi
+  if ask_yes '是否完整升级软件包（含可用的内核更新）？' no; then upgrade=yes; fi
   if ask_yes '是否清理 APT 标记的无用依赖？' no; then autoremove=yes; fi
   if ask_yes '是否安装并启用 Fail2ban？' yes; then fail2ban=yes; fi
   if ask_yes '是否启用自动安全更新？' no; then security_updates=yes; fi
@@ -655,9 +655,11 @@ packages=(screen ufw vim curl git unzip wget speedtest-cli vnstat net-tools cron
 [[ $fail2ban == no ]] || packages+=(fail2ban)
 [[ $security_updates == no ]] || packages+=(unattended-upgrades)
 if [[ $upgrade == yes ]]; then
-  note '正在升级已安装的软件包。'
-  DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
-  note '软件包升级完成。'
+  note '正在完整升级当前 Ubuntu 版本的软件包，包括可用的内核更新。'
+  upgrade_options=()
+  if [[ ! -t 0 ]]; then upgrade_options=(-y --no-remove); fi
+  DEBIAN_FRONTEND=noninteractive apt-get "${upgrade_options[@]}" dist-upgrade
+  note 'APT 完整升级已结束，请查看上方 APT 输出中仍被保留的软件包。'
 else
   note '已跳过软件包升级。'
 fi
@@ -669,7 +671,12 @@ if [[ $autoremove == yes ]]; then
 else
   note '已跳过 APT 无用依赖清理。'
 fi
-if [[ $upgrade == yes ]]; then check_fwupd_after_upgrade; fi
+if [[ $upgrade == yes ]]; then
+  check_fwupd_after_upgrade
+  if [[ -f /run/reboot-required ]]; then
+    note "系统需要重启。当前运行的内核为 $(uname -r)，请在初始化和 SSH 确认完成后安排重启。"
+  fi
+fi
 
 if [[ $(timedatectl show -p Timezone --value) != Asia/Shanghai ]]; then
   timedatectl set-timezone Asia/Shanghai

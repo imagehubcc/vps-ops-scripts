@@ -93,7 +93,9 @@ curl -4 -fsS --noproxy '*' --max-time 15 https://www.cloudflare.com/cdn-cgi/trac
 
 直接回车使用方括号中的大写选项。默认保留 SSH 端口、root 登录策略和 Swap，启用 Fail2ban，跳过软件包升级、无用依赖清理和自动安全更新。可输入多个额外放行端口，用空格分隔，例如 `80/tcp 443/tcp`。脚本会显示 root 密码状态和当前 SSH 登录策略。如果选择启用 root SSH 密码登录，已有密码时可选择保留或更换，无可用密码时需设置。普通用户通过 `sudo` 提权。
 
-每次运行都会刷新 APT 索引并检查常用工具，再按选择执行升级和清理。初始化还会启用 UFW、配置 BBR、设置时区为 `Asia/Shanghai`，并配置 journald 和 `/var/log/cron.log`。脚本会报告各项操作的结果。首次启用 UFW、调整 SSH 端口或修改 SSH 登录策略后，如脚本提示确认，请按 03.3 操作。
+每次运行都会先执行 `apt-get update` 刷新索引。选择完整升级后，脚本用 `apt-get dist-upgrade` 更新当前 Ubuntu 版本的软件包，包括需要新增依赖的内核更新。交互运行时可查看 APT 的升级、新装和移除清单再确认；非交互运行时，如果升级需要移除软件包，APT 会中止。APT 继续遵循软件包锁定和 Ubuntu 分阶段发布规则。系统要求重启时，脚本会提示在初始化和 SSH 确认完成后安排。
+
+脚本还会检查常用工具、按选择清理无用依赖、启用 UFW、配置 BBR、设置时区为 `Asia/Shanghai`，并配置 journald 和 `/var/log/cron.log`。首次启用 UFW、调整 SSH 端口或修改 SSH 登录策略后，如脚本提示确认，请按 03.3 操作。
 
 选择升级软件包后，脚本会检查 `fwupd.service`。只有服务处于失败状态、且最近一次启动日志明确显示 `libfwupd version … does not match daemon …` 时，才会报告版本冲突并询问是否修复，默认跳过。确认后，脚本从 Ubuntu 官方 `noble-updates` 定向升级 `fwupd` 及所需依赖，禁止 APT 移除软件包，并重启服务验证。非交互运行时只提示手动修复方式。
 
@@ -114,7 +116,7 @@ curl -4 -fsS --noproxy '*' --max-time 15 https://www.cloudflare.com/cdn-cgi/trac
 | `--fail2ban` / `--security-updates` | 启用 SSH 登录失败防护或自动安全更新。 |
 | `--swap-gib 2` | 创建 2 GiB Swap，或将支持的现有 swapfile 调整为 2 GiB。 |
 | `--swap-remove` / `--swap-keep` | 移除支持的 swapfile 及其开机挂载，或保留当前 Swap；两个选项都跳过交互选择。 |
-| `--upgrade` / `--autoremove` | 执行系统升级或清理 APT 标记的无用依赖。升级适合在 `screen` 中运行。 |
+| `--upgrade` / `--autoremove` | 完整升级当前 Ubuntu 版本（含可用的内核更新），或清理 APT 标记的无用依赖。升级适合在 `screen` 中运行。 |
 | `--remove-netfilter-persistent` | 迁移或备份现有防火墙规则后，可显式卸载持久化 iptables 软件包。 |
 
 ### 03.3 确认新 SSH 端口或回滚
