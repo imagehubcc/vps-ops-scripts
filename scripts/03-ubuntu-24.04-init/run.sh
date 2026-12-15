@@ -11,7 +11,7 @@ main_config=/etc/ssh/sshd_config
 fail2ban_config=/etc/fail2ban/jail.d/99-vps-init-sshd.local
 sshd=/usr/sbin/sshd
 die() { printf '错误：%s\n' "$*" >&2; exit 1; }
-note() { printf '\n[03] %s\n' "$*"; }
+note() { printf '\n%s\n' "$*"; }
 
 ask_yes() {
   local answer suffix='[y/N]'
@@ -272,7 +272,7 @@ set_vps_hostname() (
 )
 
 configure_fail2ban() {
-  local ports
+  local ports attempt
   ports=$(IFS=,; printf '%s' "$*")
   write_managed_config "$fail2ban_config" 644 <<JAIL
 [sshd]
@@ -281,55 +281,133 @@ backend = systemd
 port = $ports
 JAIL
   if [[ $config_changed == yes ]]; then fail2ban-client -t; fi
-  systemctl enable --now fail2ban.service
-  if [[ $config_changed == yes ]]; then systemctl reload-or-restart fail2ban.service; fi
+  systemctl is-enabled --quiet fail2ban.service || systemctl --quiet enable fail2ban.service
+  if ! systemctl is-active --quiet fail2ban.service; then
+    systemctl start fail2ban.service
+    fail2ban_result='已启动'
+  elif [[ $config_changed == yes ]]; then
+    systemctl reload-or-restart fail2ban.service
+    fail2ban_result='配置已更新'
+  else
+    fail2ban_result='配置未变'
+  fi
+  for attempt in {1..10}; do
+    if fail2ban-client status sshd >/dev/null 2>&1; then
+      fail2ban_result+="，sshd 防护已运行"
+      return 0
+    fi
+    sleep 1
+  done
+  die 'Fail2ban 的 sshd 防护未就绪，请检查 fail2ban-client status sshd。'
+}
+
+package_versions() {
+  local arch
+  arch=$(dpkg --print-architecture) || return 1
+  dpkg-query -W -f='${db:Status-Status}\t${Package}\t${Architecture}\t${Version}\n' |
+    awk -F '\t' -v native="$arch" '$1 == "installed" {
+      name = $2
+      if ($3 != native && $3 != "all") name = name ":" $3
+      print name, $4
+    }'
+}
+
+summarize_packages() {
+  local pkg version
+  local -A before=() after=()
+  local added=0 updated=0 removed=0
+  while read -r pkg version; do
+    [[ -z $pkg ]] || before[$pkg]=$version
+  done <<< "$packages_before"
+  while read -r pkg version; do
+    [[ -n $pkg ]] || continue
+    after[$pkg]=$version
+    if [[ -z ${before[$pkg]:-} ]]; then
+      added=$((added + 1))
+    elif [[ ${before[$pkg]} != "$version" ]]; then
+      updated=$((updated + 1))
+    fi
+  done <<< "$packages_after"
+  for pkg in "${!before[@]}"; do
+    if [[ -z ${after[$pkg]:-} ]]; then removed=$((removed + 1)); fi
+  done
+  package_totals="新装 $added，更新 $updated，移除 $removed（含依赖）"
+  new_tools=()
+  updated_tools=()
+  existing_tools=()
+  for pkg in "${packages[@]}"; do
+    [[ -n ${after[$pkg]:-} ]] || die "软件包未安装完成：$pkg"
+    if [[ -z ${before[$pkg]:-} ]]; then
+      new_tools+=("$pkg")
+    elif [[ ${before[$pkg]} != "${after[$pkg]}" ]]; then
+      updated_tools+=("$pkg")
+    else
+      existing_tools+=("$pkg")
+    fi
+  done
+}
+
+print_package_list() {
+  local label=$1 line
+  shift
+  (( $# )) || return 0
+  while IFS= read -r line; do
+    printf '  %s  %s\n' "$label" "$line"
+    label='        '
+  done < <(printf '%s\n' "$*" | fmt -w 62)
 }
 
 print_init_summary() {
-  local apt_result='已刷新索引，常用工具就绪'
+  local apt_result='已刷新索引'
   local firewall='UFW 已启用'
   [[ $upgrade == no ]] || apt_result+='，已执行完整升级'
-  [[ $autoremove == no ]] || apt_result+='，已清理无用依赖'
+  [[ $autoremove == no ]] || apt_result+='，已执行依赖清理'
   if [[ $ports_changed == yes ]]; then
     note '初始化进度'
   else
     note '初始化完成'
   fi
-  printf '  软件包  %s\n' "$apt_result"
-  if [[ $security_updates == yes ]]; then printf '  更新    已启用自动安全更新\n'; fi
+  printf '%s\n' '────────────────────────────────────────────────────────'
+  printf '  软件管理  %s\n' "$apt_result"
+  printf '  包变更    %s\n' "$package_totals"
+  print_package_list '新装工具' "${new_tools[@]}"
+  print_package_list '更新工具' "${updated_tools[@]}"
+  print_package_list '已有工具' "${existing_tools[@]}"
+  if [[ $security_updates == yes ]]; then printf '  安全更新  已启用自动更新\n'; fi
   if (( ${#installed_persistent[@]} )); then
-    printf '  已卸载  %s\n' "${installed_persistent[*]}"
+    printf '  已卸载    %s\n' "${installed_persistent[*]}"
   fi
   if [[ -n ${fwupd_result:-} ]]; then printf '  固件服务  %s\n' "$fwupd_result"; fi
-  if [[ -n $new_hostname && $new_hostname != "$old_hostname" ]]; then
-    printf '  主机名  %s → %s\n' "$old_hostname" "$new_hostname"
-  fi
-  printf '  系统    %s，%s\n' "$timezone_result" "$bbr_result"
-  printf '  日志    journald 磁盘上限 %s，运行时上限 %s，Cron 日志已启用\n' "$system_max" "$runtime_max"
-  if [[ $password_action == set ]]; then printf '  root    密码已更新\n'; fi
+  printf '\n  时区      %s\n' "$timezone_result"
+  printf '  网络      %s\n' "$bbr_result"
+  printf '  日志      journald 磁盘上限 %s，运行时上限 %s\n' "$system_max" "$runtime_max"
+  printf '  Cron      /var/log/cron.log\n'
+  printf '  Swap      %s\n' "$swap_result"
+  if [[ $password_action == set ]]; then printf '  root      密码已更新\n'; fi
   if [[ $update_root_policy == yes ]]; then
     if [[ $root_login == password ]]; then
-      printf '  root    SSH 允许密码登录\n'
+      printf '  root      SSH 允许密码登录\n'
     else
-      printf '  root    SSH 仅允许密钥登录\n'
+      printf '  root      SSH 仅允许密钥登录\n'
     fi
   fi
-  if [[ -n ${swap_result:-} ]]; then printf '  Swap    %s\n' "$swap_result"; fi
   if (( ${#extra_rules[@]} )); then firewall+="，额外放行 ${extra_rules[*]}"; fi
-  printf '  防火墙  %s\n' "$firewall"
+  printf '\n  防火墙    %s\n' "$firewall"
   if [[ $ports_changed == yes ]]; then
-    printf '  SSH     %s → %s（待确认）\n' "${old_ports[*]}" "$port"
-    if [[ $fail2ban == yes ]]; then printf '  防护    确认后配置 Fail2ban\n'; fi
+    printf '  SSH       %s → %s（待确认）\n' "${old_ports[*]}" "$port"
+    if [[ $fail2ban == yes ]]; then printf '  Fail2ban  确认后配置 SSH 防护\n'; fi
   else
-    printf '  SSH     端口 %s' "${final_ports[*]}"
-    if [[ $fail2ban == yes ]]; then printf '，Fail2ban 已启用'; fi
-    printf '\n'
+    printf '  SSH       端口 %s\n' "${final_ports[*]}"
+    if [[ $fail2ban == yes ]]; then printf '  Fail2ban  %s\n' "$fail2ban_result"; fi
+  fi
+  if [[ -n $new_hostname && $new_hostname != "$old_hostname" ]]; then
+    printf '  主机名    %s → %s\n' "$old_hostname" "$new_hostname"
   fi
   if [[ -f /run/reboot-required ]]; then
     if [[ $ports_changed == yes ]]; then
-      printf '  待办    确认 SSH 切换后重启系统\n'
+      printf '  待办      确认 SSH 切换后重启系统\n'
     else
-      printf '  待办    系统需要重启\n'
+      printf '  待办      系统需要重启\n'
     fi
   fi
 }
@@ -590,7 +668,7 @@ case ${1:-} in
     done < "$state/retire-rules"
     if [[ -f $state/update-fail2ban ]]; then
       configure_fail2ban "${final_ports[@]}"
-      note "Fail2ban 已启用，防护端口 ${final_ports[*]}。"
+      note "Fail2ban $fail2ban_result，端口 ${final_ports[*]}。"
     fi
     systemctl stop "$timer.timer"
     rm -rf -- "$state"
@@ -682,14 +760,7 @@ for p in "${old_ports[@]}"; do
   check_listener "$p" || die "现有 SSH 端口 $p 与运行时监听不一致。"
 done
 note "检测到 SSH 当前端口：${old_ports[*]}（$mode 模式）。"
-old_hostname=$(hostname)
 if [[ $interactive_setup == yes ]]; then
-  while true; do
-    read -r -p "新主机名（当前 $old_hostname，回车保留）：" new_hostname || die '交互输入已结束。'
-    new_hostname=${new_hostname,,}
-    if [[ -z $new_hostname ]] || valid_hostname "$new_hostname"; then break; fi
-    printf '%s\n' '请输入有效的主机名，例如 web-01 或 web-01.example.com，最长 64 个字符。'
-  done
   if ask_yes '是否修改 SSH 端口？' yes; then
     read -r -p '输入新 SSH 端口（1–65535）：' port
     valid_port "$port" || die 'SSH 端口必须为 1–65535。'
@@ -700,7 +771,11 @@ if [[ $interactive_setup == yes ]]; then
   fi
   if ask_yes '是否完整升级软件包（含可用的内核更新）？' yes; then upgrade=yes; fi
   if ask_yes '是否清理 APT 标记的无用依赖？' yes; then autoremove=yes; fi
-  if ask_yes '是否安装并启用 Fail2ban？' yes; then fail2ban=yes; fi
+  fail2ban_prompt='是否安装并启用 Fail2ban？'
+  if [[ $(dpkg-query -W -f='${db:Status-Status}' fail2ban 2>/dev/null || true) == installed ]]; then
+    fail2ban_prompt='已安装 Fail2ban，是否检查并启用 SSH 防护？'
+  fi
+  if ask_yes "$fail2ban_prompt" yes; then fail2ban=yes; fi
   if ask_yes '是否启用自动安全更新？' yes; then security_updates=yes; fi
   read -r -a extra_rules -p '需要额外放行的端口（例如 80/tcp 443/tcp，回车跳过）：' || extra_rules=()
   for entry in "${extra_rules[@]}"; do
@@ -776,6 +851,7 @@ if [[ $password_action == set ]]; then
 fi
 [[ $root_login != password || $root_status == P ]] || die 'root 没有可用密码。'
 
+packages_before=$(package_versions)
 note '正在刷新 APT 软件包索引。'
 apt-get -o APT::Update::Error-Mode=any update
 note 'APT 软件包索引已刷新。'
@@ -800,7 +876,6 @@ else
   note '已跳过软件包升级。'
 fi
 DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}"
-note '所选软件包已就绪。'
 if [[ $autoremove == yes ]]; then
   DEBIAN_FRONTEND=noninteractive apt-get autoremove -y
   note 'APT 无用依赖清理完成。'
@@ -811,16 +886,17 @@ if [[ $upgrade == yes ]]; then
   check_fwupd_after_upgrade
 fi
 
-if [[ -n $new_hostname && $new_hostname != "$old_hostname" ]]; then
-  set_vps_hostname "$new_hostname"
-fi
-if [[ $(timedatectl show -p Timezone --value) != Asia/Shanghai ]]; then
+packages_after=$(package_versions)
+summarize_packages
+old_timezone=$(timedatectl show -p Timezone --value)
+if [[ $old_timezone != Asia/Shanghai ]]; then
   timedatectl set-timezone Asia/Shanghai
-  timezone_result='时区已设为 Asia/Shanghai'
+  [[ $(timedatectl show -p Timezone --value) == Asia/Shanghai ]] || die '时区校验失败。'
+  timezone_result="${old_timezone:-未设置} → Asia/Shanghai"
 else
-  timezone_result='时区 Asia/Shanghai'
+  timezone_result='Asia/Shanghai（保持原设置）'
 fi
-note "$timezone_result。"
+note "时区 $timezone_result。"
 modprobe tcp_bbr 2>/dev/null || true
 if [[ " $(sysctl -n net.ipv4.tcp_available_congestion_control) " == *' bbr '* ]]; then
   if [[ $(sysctl -n net.core.default_qdisc) != fq ||
@@ -898,7 +974,7 @@ if [[ $security_updates == yes ]]; then
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 APT
-  systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
+  systemctl --quiet enable --now apt-daily.timer apt-daily-upgrade.timer
   note 'APT 自动安全更新已启用。'
 fi
 if [[ -f $fail2ban_config ]] &&
@@ -921,7 +997,21 @@ if [[ $swap_action != keep ]]; then
   fi
   change_swap
 else
+  swap_result='保留原配置'
   note '已保留当前 Swap 配置。'
+fi
+
+old_hostname=$(hostname)
+if [[ $interactive_setup == yes ]]; then
+  while true; do
+    read -r -p "新主机名（当前 $old_hostname，回车保留）：" new_hostname || die '交互输入已结束。'
+    new_hostname=${new_hostname,,}
+    if [[ -z $new_hostname ]] || valid_hostname "$new_hostname"; then break; fi
+    printf '%s\n' '请输入有效的主机名，例如 web-01 或 web-01.example.com，最长 64 个字符。'
+  done
+fi
+if [[ -n $new_hostname && $new_hostname != "$old_hostname" ]]; then
+  set_vps_hostname "$new_hostname"
 fi
 
 ensure_sshd_runtime
@@ -944,7 +1034,7 @@ if [[ $ports_changed == no && $all_final_ready == yes && $update_root_policy == 
    ufw status | grep -Fxq 'Status: active' &&
    grep -Fxq IPV6=yes /etc/default/ufw; then
   for entry in "${extra_rules[@]}"; do ufw allow "$entry"; done
-  systemctl enable ufw.service
+  systemctl is-enabled --quiet ufw.service || systemctl --quiet enable ufw.service
   if [[ $fail2ban == yes ]]; then configure_fail2ban "${final_ports[@]}"; fi
   print_init_summary
   exit 0
@@ -1032,7 +1122,7 @@ for p in "${staged_ports[@]}"; do
 done
 for entry in "${extra_rules[@]}"; do ufw allow "$entry"; done
 ufw --force enable
-systemctl enable ufw.service
+systemctl is-enabled --quiet ufw.service || systemctl --quiet enable ufw.service
 if [[ $ports_changed == no ]]; then
   reload_ssh
   root_policy_matches "$root_login" || die '现有 SSH 规则覆盖了所选的 root 登录策略。'
