@@ -121,8 +121,10 @@ restore_ssh() {
     systemctl reload-or-restart fail2ban.service
   fi
   systemctl stop "$timer.timer" >/dev/null 2>&1 || true
+  local restored_ports
+  restored_ports=$(paste -sd ' ' "$state/old-ports")
   rm -rf -- "$state"
-  printf '%s\n' '已恢复原有 SSH 和 UFW 配置，已清理过渡文件。'
+  note "已回滚 SSH 和 UFW，恢复端口 $restored_ports。"
 }
 
 check_listener() {
@@ -151,6 +153,7 @@ check_fwupd_after_upgrade() {
   mismatch=$(grep -m1 -E 'libfwupd version [^[:space:]]+ does not match daemon [^[:space:]]+' <<< "$journal") ||
     return 0
 
+  fwupd_result='fwupd 版本冲突待处理'
   note "检测到 fwupd 版本不匹配。$mismatch"
   if [[ ! -t 0 ]]; then
     note '可在终端运行 sudo apt-get --no-remove install fwupd/noble-updates，然后重启 fwupd.service。'
@@ -162,6 +165,7 @@ check_fwupd_after_upgrade() {
   fi
   if DEBIAN_FRONTEND=noninteractive apt-get -y --no-remove install fwupd/noble-updates &&
      systemctl restart fwupd.service && systemctl is-active --quiet fwupd.service; then
+    fwupd_result='已修复 fwupd 版本冲突'
     note 'fwupd 修复成功，服务已运行。'
   else
     printf '%s\n' 'fwupd 修复未通过。可运行 journalctl -u fwupd.service -n 40 --no-pager 查看日志。' >&2
@@ -216,7 +220,52 @@ JAIL
   if [[ $config_changed == yes ]]; then fail2ban-client -t; fi
   systemctl enable --now fail2ban.service
   if [[ $config_changed == yes ]]; then systemctl reload-or-restart fail2ban.service; fi
-  note "Fail2ban 已启用，SSH 防护端口：$ports。"
+}
+
+print_init_summary() {
+  local apt_result='已刷新索引，常用工具就绪'
+  local firewall='UFW 已启用'
+  [[ $upgrade == no ]] || apt_result+='，已执行完整升级'
+  [[ $autoremove == no ]] || apt_result+='，已清理无用依赖'
+  if [[ $ports_changed == yes ]]; then
+    note '初始化进度'
+  else
+    note '初始化完成'
+  fi
+  printf '  软件包  %s\n' "$apt_result"
+  if [[ $security_updates == yes ]]; then printf '  更新    已启用自动安全更新\n'; fi
+  if (( ${#installed_persistent[@]} )); then
+    printf '  已卸载  %s\n' "${installed_persistent[*]}"
+  fi
+  if [[ -n ${fwupd_result:-} ]]; then printf '  固件服务  %s\n' "$fwupd_result"; fi
+  printf '  系统    %s，%s\n' "$timezone_result" "$bbr_result"
+  printf '  日志    journald 磁盘上限 %s，运行时上限 %s，Cron 日志已启用\n' "$system_max" "$runtime_max"
+  if [[ $password_action == set ]]; then printf '  root    密码已更新\n'; fi
+  if [[ $update_root_policy == yes ]]; then
+    if [[ $root_login == password ]]; then
+      printf '  root    SSH 允许密码登录\n'
+    else
+      printf '  root    SSH 仅允许密钥登录\n'
+    fi
+  fi
+  if [[ -n ${swap_result:-} ]]; then printf '  Swap    %s\n' "$swap_result"; fi
+  if (( ${#extra_rules[@]} )); then firewall+="，额外放行 ${extra_rules[*]}"; fi
+  printf '  防火墙  %s\n' "$firewall"
+  if [[ $ports_changed == yes ]]; then
+    printf '  SSH     %s → %s（待确认）\n' "${old_ports[*]}" "$port"
+    if [[ $fail2ban == yes ]]; then printf '  防护    确认后配置 Fail2ban\n'; fi
+  else
+    printf '  SSH     端口 %s' "${final_ports[*]}"
+    if [[ $fail2ban == yes ]]; then printf '，Fail2ban 已启用'; fi
+    printf '\n'
+  fi
+  if [[ -f /run/reboot-required ]]; then
+    if [[ $ports_changed == yes ]]; then
+      printf '  待办    确认 SSH 切换后重启系统\n'
+    else
+      printf '  待办    系统需要重启\n'
+    fi
+  fi
 }
 
 write_ports() {
@@ -448,7 +497,7 @@ case ${1:-} in
       die "请在通过端口 $port 新登录的 SSH 会话中运行确认命令。"
     systemd-run --quiet --collect --unit=vps-init-ssh-finalize \
       /bin/bash "$state/runner.sh" --finalize
-    printf '%s\n' '已提交切换。可用 journalctl -u vps-init-ssh-finalize -n 30 查看结果。'
+    printf '已提交 SSH 端口 %s 的切换请求。查看结果：journalctl -u vps-init-ssh-finalize -n 15 --no-pager\n' "$port"
     exit
     ;;
   --finalize)
@@ -475,11 +524,11 @@ case ${1:-} in
     done < "$state/retire-rules"
     if [[ -f $state/update-fail2ban ]]; then
       configure_fail2ban "${final_ports[@]}"
+      note "Fail2ban 已启用，防护端口 ${final_ports[*]}。"
     fi
     systemctl stop "$timer.timer"
     rm -rf -- "$state"
-    printf 'SSH 切换已确认，当前监听端口：%s。已清理过渡文件。\n' "${final_ports[*]}"
-    ufw status verbose
+    note "SSH 切换完成，当前端口 ${final_ports[*]}。"
     exit
     ;;
 esac
@@ -490,6 +539,8 @@ port=
 retire_old_rules=auto
 swap_gib=
 swap_action=ask
+swap_result=
+fwupd_result=
 upgrade=no
 autoremove=no
 root_login=ask
@@ -678,17 +729,15 @@ else
 fi
 if [[ $upgrade == yes ]]; then
   check_fwupd_after_upgrade
-  if [[ -f /run/reboot-required ]]; then
-    note "系统需要重启。当前运行的内核为 $(uname -r)，请在初始化和 SSH 确认完成后安排重启。"
-  fi
 fi
 
 if [[ $(timedatectl show -p Timezone --value) != Asia/Shanghai ]]; then
   timedatectl set-timezone Asia/Shanghai
-  note '时区已设置为 Asia/Shanghai。'
+  timezone_result='时区已设为 Asia/Shanghai'
 else
-  note '当前时区为 Asia/Shanghai。'
+  timezone_result='时区 Asia/Shanghai'
 fi
+note "$timezone_result。"
 modprobe tcp_bbr 2>/dev/null || true
 if [[ " $(sysctl -n net.ipv4.tcp_available_congestion_control) " == *' bbr '* ]]; then
   if [[ $(sysctl -n net.core.default_qdisc) != fq ||
@@ -698,8 +747,10 @@ if [[ " $(sysctl -n net.ipv4.tcp_available_congestion_control) " == *' bbr '* ]]
   printf '%s\n' 'net.core.default_qdisc = fq' 'net.ipv4.tcp_congestion_control = bbr' \
     | write_managed_config /etc/sysctl.d/99-vps-init-bbr.conf 644
   [[ $(sysctl -n net.ipv4.tcp_congestion_control) == bbr ]] || die 'BBR 验证失败。'
+  bbr_result='BBR 和 fq 已启用'
   note 'BBR 与 fq 已启用，配置已持久化。'
 else
+  bbr_result='内核不支持 BBR，已跳过'
   printf '%s\n' '当前内核未提供 BBR，本次跳过。' >&2
 fi
 
@@ -778,6 +829,13 @@ if [[ $swap_action != keep ]]; then
   select_swap
   [[ $swapfile == "$requested_swapfile" && $swap_action == "$requested_swap_action" ]] ||
     die 'Swap 布局在初始化期间发生变化，请重新检查。'
+  if [[ $swap_action == remove ]]; then
+    swap_result="已移除 $swapfile 及开机挂载"
+  elif [[ -f $swapfile ]]; then
+    swap_result="已调整为 $swap_gib GiB（$swapfile）"
+  else
+    swap_result="已创建 $swap_gib GiB（$swapfile），开机自动挂载"
+  fi
   change_swap
 else
   note '已保留当前 Swap 配置。'
@@ -805,9 +863,7 @@ if [[ $ports_changed == no && $all_final_ready == yes && $update_root_policy == 
   for entry in "${extra_rules[@]}"; do ufw allow "$entry"; done
   systemctl enable ufw.service
   if [[ $fail2ban == yes ]]; then configure_fail2ban "${final_ports[@]}"; fi
-  note "初始化完成。SSH 端口 ${final_ports[*]}、root 登录策略和 UFW 已生效，无需重新确认。"
-  ufw status verbose
-  if [[ -r /proc/mdstat ]]; then cat /proc/mdstat; fi
+  print_init_summary
   exit 0
 fi
 
@@ -904,17 +960,13 @@ if [[ $ports_changed == no ]]; then
   if [[ $fail2ban == yes ]]; then configure_fail2ban "${final_ports[@]}"; fi
   systemctl stop "$timer.timer"
   rm -rf -- "$state"
-  note "初始化完成。SSH 端口 ${final_ports[*]} 保持不变，无需重新登录确认。"
-  ufw status verbose
-  if [[ -r /proc/mdstat ]]; then cat /proc/mdstat; fi
+  print_init_summary
   exit 0
 fi
-note "UFW 已启用并设置为开机加载。确认前保留的 SSH 端口：${staged_ports[*]}。"
-if [[ $fail2ban == yes ]]; then note '确认 SSH 后将启用或更新 Fail2ban 的 SSH 防护。'; fi
 touch "$state/ready"
+print_init_summary
 printf '\n请保留当前 SSH 会话。十分钟内用第二个终端登录新端口 %s。\n' "$port"
 printf '新会话中执行：bash %s/runner.sh --confirm\n' "$state"
 printf '需要立即回滚时执行：bash %s/runner.sh --rollback\n' "$state"
-if [[ -r /proc/mdstat ]]; then cat /proc/mdstat; fi
 systemd-run --quiet --collect --unit=vps-init-ssh-apply \
   /bin/bash "$state/runner.sh" --apply-staged
