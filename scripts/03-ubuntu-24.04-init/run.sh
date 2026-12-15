@@ -88,7 +88,11 @@ ensure_sshd_runtime() {
 reload_ssh() {
   ensure_sshd_runtime
   "$sshd" -t
-  if [[ $(<"$state/mode") == socket ]]; then
+  if [[ -f $state/keep-ports ]]; then
+    if grep -Fxq -- "$main_config" "$state/files" && systemctl is-active --quiet ssh.service; then
+      systemctl reload ssh.service
+    fi
+  elif [[ $(<"$state/mode") == socket ]]; then
     systemctl daemon-reload
     systemctl stop ssh.service ssh.socket
     systemctl start ssh.socket
@@ -579,6 +583,8 @@ if [[ -z $port ]]; then
 else
   final_ports=("$port")
 fi
+ports_changed=no
+if [[ ${old_ports[*]} != "${final_ports[*]}" ]]; then ports_changed=yes; fi
 managed_old_ports=()
 if [[ -f $managed && ! -L $managed ]]; then
   mapfile -t managed_old_ports < <(awk 'tolower($1)=="port" {print $2}' "$managed")
@@ -586,10 +592,11 @@ fi
 if ! printf '%s\n' "${old_ports[@]}" | grep -Fxq "$port" && check_listener "$port"; then
   die "目标端口 $port 已被占用。"
 fi
-if "$sshd" -T | awk '$1=="listenaddress" && $2 !~ /^(0\.0\.0\.0:|\[::\]:)/ {specific=1} END {exit !specific}'; then
+if [[ $ports_changed == yes ]] &&
+   "$sshd" -T | awk '$1=="listenaddress" && $2 !~ /^(0\.0\.0\.0:|\[::\]:)/ {specific=1} END {exit !specific}'; then
   die '发现为特定地址绑定的 SSH，请先核对 ListenAddress 再迁移。'
 fi
-if [[ $mode == socket ]] &&
+if [[ $ports_changed == yes && $mode == socket ]] &&
    systemctl cat ssh.socket | awk -v own="$socket_conf" '
      /^# \// { path=substr($0,3) }
      /^ListenStream=/ && path !~ /^\/(usr\/)?lib\/systemd\/system\/ssh\.socket$/ &&
@@ -781,15 +788,20 @@ fi
 ensure_sshd_runtime
 "$sshd" -t
 current_ports=$("$sshd" -T | awk '$1=="port" {print $2}' | sort -nu)
+expected_ports=$(printf '%s\n' "${final_ports[@]}")
+if [[ $ports_changed == no && $current_ports != "$expected_ports" ]]; then
+  die '初始化期间检测到 SSH 端口配置变化，请核对后重试。'
+fi
 current_rules=$(ufw show added)
+update_root_policy=no
+if ! root_policy_matches "$root_login"; then update_root_policy=yes; fi
 all_final_ready=yes
 for p in "${final_ports[@]}"; do
   if ! check_listener "$p" || ! grep -Eq "^ufw allow $p/tcp([[:space:]]|$)" <<< "$current_rules"; then
     all_final_ready=no
   fi
 done
-if [[ $current_ports == "$(printf '%s\n' "${final_ports[@]}" | sort -nu)" && $all_final_ready == yes ]] &&
-   root_policy_matches "$root_login" &&
+if [[ $ports_changed == no && $all_final_ready == yes && $update_root_policy == no ]] &&
    ufw status | grep -Fxq 'Status: active' &&
    grep -Fxq IPV6=yes /etc/default/ufw; then
   for entry in "${extra_rules[@]}"; do ufw allow "$entry"; done
@@ -813,6 +825,7 @@ printf '%s\n' "${final_ports[@]}" > "$state/final-ports"
 printf '%s\n' "${SSH_CONNECTION:-}" > "$state/session"
 : > "$state/files"
 : > "$state/retire-rules"
+if [[ $ports_changed == no ]]; then touch "$state/keep-ports"; fi
 if ufw status | grep -Fxq 'Status: active'; then
   echo yes > "$state/ufw-active"
 else
@@ -823,42 +836,47 @@ if systemctl is-enabled --quiet ufw.service; then
 else
   echo no > "$state/ufw-enabled"
 fi
-mkdir -p /etc/ssh/sshd_config.d
-[[ $mode != socket ]] || mkdir -p /etc/systemd/system/ssh.socket.d
-backup_path "$managed"
 if [[ $fail2ban == yes ]]; then
   backup_path "$fail2ban_config"
   touch "$state/update-fail2ban"
 fi
-[[ $root_login == keep ]] || backup_path "$main_config"
-[[ $mode != socket ]] || backup_path "$socket_conf"
+[[ $update_root_policy == no ]] || backup_path "$main_config"
 for path in /etc/default/ufw /etc/ufw/ufw.conf /etc/ufw/user.rules /etc/ufw/user6.rules; do
   backup_path "$path"
 done
-files=(/etc/ssh/sshd_config)
-shopt -s nullglob
-files+=(/etc/ssh/sshd_config.d/*.conf)
-for path in "${files[@]}"; do
-  if [[ $path != "$managed" ]] && grep -qiE '^[[:space:]]*port[[:space:]=]' "$path"; then
-    [[ ! -L $path ]] || die "发现 SSH 配置符号链接：$path"
-    backup_path "$path"
-  fi
-done
+if [[ $ports_changed == yes ]]; then
+  mkdir -p /etc/ssh/sshd_config.d
+  [[ $mode != socket ]] || mkdir -p /etc/systemd/system/ssh.socket.d
+  backup_path "$managed"
+  [[ $mode != socket ]] || backup_path "$socket_conf"
+  files=("$main_config")
+  shopt -s nullglob
+  files+=(/etc/ssh/sshd_config.d/*.conf)
+  for path in "${files[@]}"; do
+    if [[ $path != "$managed" ]] && grep -qiE '^[[:space:]]*port[[:space:]=]' "$path"; then
+      [[ ! -L $path ]] || die "发现 SSH 配置符号链接：$path"
+      backup_path "$path"
+    fi
+  done
+fi
 
 systemd-run --quiet --collect --unit="$timer" --on-active=10min --timer-property=AccuracySec=1s \
   /bin/bash "$state/runner.sh" --rollback
 transition_armed=yes
 trap 'rc=$?; printf "SSH 切换失败。自动回滚已安排，也可以在控制台执行：bash %s/runner.sh --rollback\n" "$state" >&2; exit "$rc"' ERR
 
-for path in "${files[@]}"; do
-  if [[ $path != "$managed" ]] && grep -Fxq "$path" "$state/files" &&
-     grep -qiE '^[[:space:]]*port[[:space:]=]' "$path"; then
-    sed -i -E 's/^([[:space:]]*port[[:space:]=].*)$/# vps-init: \1/I' "$path"
-  fi
-done
-configure_root_policy "$root_login"
-mapfile -t staged_ports < <(printf '%s\n' "${old_ports[@]}" "${final_ports[@]}" | sort -nu)
-write_ports "${staged_ports[@]}"
+if [[ $update_root_policy == yes ]]; then configure_root_policy "$root_login"; fi
+staged_ports=("${final_ports[@]}")
+if [[ $ports_changed == yes ]]; then
+  for path in "${files[@]}"; do
+    if [[ $path != "$managed" ]] && grep -Fxq "$path" "$state/files" &&
+       grep -qiE '^[[:space:]]*port[[:space:]=]' "$path"; then
+      sed -i -E 's/^([[:space:]]*port[[:space:]=].*)$/# vps-init: \1/I' "$path"
+    fi
+  done
+  mapfile -t staged_ports < <(printf '%s\n' "${old_ports[@]}" "${final_ports[@]}" | sort -nu)
+  write_ports "${staged_ports[@]}"
+fi
 sed -i -E 's/^[[:space:]]*IPV6=.*/IPV6=yes/' /etc/default/ufw
 grep -Fxq IPV6=yes /etc/default/ufw || printf '\nIPV6=yes\n' >> /etc/default/ufw
 existing_rules=$(ufw show added)
@@ -866,9 +884,8 @@ for p in "${staged_ports[@]}"; do
   known_rule=no
   if grep -Eq "^ufw allow $p/tcp([[:space:]]|$)" <<< "$existing_rules"; then
     known_rule=yes
-  else
-    ufw allow "$p/tcp"
   fi
+  if [[ $ports_changed == no || $known_rule == no ]]; then ufw allow "$p/tcp"; fi
   if ! contains_port "$p" "${final_ports[@]}" &&
      ! printf '%s\n' "${extra_rules[@]}" | grep -Fxq "$p/tcp" &&
      { [[ $known_rule == no || $retire_old_rules == yes ]] ||
@@ -879,6 +896,21 @@ done
 for entry in "${extra_rules[@]}"; do ufw allow "$entry"; done
 ufw --force enable
 systemctl enable ufw.service
+if [[ $ports_changed == no ]]; then
+  reload_ssh
+  root_policy_matches "$root_login" || die '现有 SSH 规则覆盖了所选的 root 登录策略。'
+  for p in "${final_ports[@]}"; do
+    wait_for_listener "$p" || die "原 SSH 端口 $p 不可用，等待定时恢复。"
+  done
+  ufw status | grep -Fxq 'Status: active' || die 'UFW 未启用，等待定时恢复。'
+  if [[ $fail2ban == yes ]]; then configure_fail2ban "${final_ports[@]}"; fi
+  systemctl stop "$timer.timer"
+  rm -rf -- "$state"
+  note "初始化完成。SSH 端口 ${final_ports[*]} 保持不变，无需重新登录确认。"
+  ufw status verbose
+  if [[ -r /proc/mdstat ]]; then cat /proc/mdstat; fi
+  exit 0
+fi
 note "UFW 已启用并设置为开机加载。确认前保留的 SSH 端口：${staged_ports[*]}。"
 if [[ $fail2ban == yes ]]; then note '确认 SSH 后将启用或更新 Fail2ban 的 SSH 防护。'; fi
 touch "$state/ready"

@@ -95,7 +95,7 @@ curl -4 -fsS --noproxy '*' --max-time 15 https://www.cloudflare.com/cdn-cgi/trac
 
 每次运行都会先执行 `apt-get update` 刷新索引。选择完整升级后，脚本用 `apt-get dist-upgrade` 更新当前 Ubuntu 版本的软件包，包括需要新增依赖的内核更新。交互运行时可查看 APT 的升级、新装和移除清单再确认；非交互运行时，如果升级需要移除软件包，APT 会中止。APT 继续遵循软件包锁定和 Ubuntu 分阶段发布规则。系统要求重启时，脚本会提示在初始化和 SSH 确认完成后安排。
 
-脚本还会检查常用工具、按选择清理无用依赖、启用 UFW、配置 BBR、设置时区为 `Asia/Shanghai`，并配置 journald 和 `/var/log/cron.log`。首次启用 UFW、调整 SSH 端口或修改 SSH 登录策略后，如脚本提示确认，请按 03.3 操作。
+脚本还会检查常用工具、按选择清理无用依赖、启用 UFW、配置 BBR、设置时区为 `Asia/Shanghai`，并配置 journald 和 `/var/log/cron.log`。仅当 SSH 监听端口发生变化时，需要按 03.3 从第二个终端确认。保留端口时，脚本会直接验证原监听并完成初始化，即使首次启用 UFW 或调整 root 登录策略也无需二次登录。
 
 选择升级软件包后，脚本会检查 `fwupd.service`。只有服务处于失败状态、且最近一次启动日志明确显示 `libfwupd version … does not match daemon …` 时，才会报告版本冲突并询问是否修复，默认跳过。确认后，脚本从 Ubuntu 官方 `noble-updates` 定向升级 `fwupd` 及所需依赖，禁止 APT 移除软件包，并重启服务验证。非交互运行时只提示手动修复方式。
 
