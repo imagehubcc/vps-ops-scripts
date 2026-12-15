@@ -559,7 +559,7 @@ for p in "${old_ports[@]}"; do
 done
 note "检测到 SSH 当前端口：${old_ports[*]}（$mode 模式）。"
 if [[ $interactive_setup == yes ]]; then
-  if ask_yes '是否修改 SSH 端口？' no; then
+  if ask_yes '是否修改 SSH 端口？' yes; then
     read -r -p '输入新 SSH 端口（1–65535）：' port
     valid_port "$port" || die 'SSH 端口必须为 1–65535。'
     retire_old_rules=no
@@ -567,10 +567,10 @@ if [[ $interactive_setup == yes ]]; then
       retire_old_rules=yes
     fi
   fi
-  if ask_yes '是否完整升级软件包（含可用的内核更新）？' no; then upgrade=yes; fi
-  if ask_yes '是否清理 APT 标记的无用依赖？' no; then autoremove=yes; fi
+  if ask_yes '是否完整升级软件包（含可用的内核更新）？' yes; then upgrade=yes; fi
+  if ask_yes '是否清理 APT 标记的无用依赖？' yes; then autoremove=yes; fi
   if ask_yes '是否安装并启用 Fail2ban？' yes; then fail2ban=yes; fi
-  if ask_yes '是否启用自动安全更新？' no; then security_updates=yes; fi
+  if ask_yes '是否启用自动安全更新？' yes; then security_updates=yes; fi
   read -r -a extra_rules -p '需要额外放行的端口（例如 80/tcp 443/tcp，回车跳过）：' || extra_rules=()
   for entry in "${extra_rules[@]}"; do
     [[ $entry =~ ^([0-9]+)/(tcp|udp)$ ]] && valid_port "${BASH_REMATCH[1]}" ||
@@ -626,17 +626,15 @@ printf 'root 密码状态：%s（P 有密码，L 锁定，NP 无密码）\n' "$r
   awk '$1 ~ /^(permitrootlogin|passwordauthentication|authenticationmethods)$/'
 if [[ $root_login == ask ]]; then
   root_login=keep
-  if [[ -t 0 ]]; then
-    read -r -p '启用 root SSH 密码登录？[y/N] ' answer
-    if [[ ${answer,,} == y || ${answer,,} == yes ]]; then root_login=password; fi
+  if [[ -t 0 ]] && ask_yes '启用 root SSH 密码登录？' yes; then
+    root_login=password
   fi
 fi
 if [[ $root_login == password && $password_action == ask ]]; then
   if [[ $root_status != P ]]; then
     password_action=set
-  elif [[ -t 0 ]]; then
-    read -r -p 'root 已有密码，是否更换？[y/N] ' answer
-    if [[ ${answer,,} == y || ${answer,,} == yes ]]; then password_action=set; fi
+  elif [[ -t 0 ]] && ask_yes 'root 已有密码，是否更换？' yes; then
+    password_action=set
   fi
 fi
 if [[ $password_action == set ]]; then
