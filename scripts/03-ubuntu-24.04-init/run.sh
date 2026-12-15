@@ -39,6 +39,7 @@ usage() {
 用法：bash ubuntu-24.04-vps-init.sh [选项]
   无参数时，在交互终端选择 SSH、APT、Fail2ban 和 Swap 操作。
   --ssh-port N                     新 SSH 端口；省略时保留当前端口
+  --hostname NAME                  设置主机名，例如 web-01 或 web-01.example.com
   --remove-old-ssh-rules           确认后移除旧 SSH 端口的普通 TCP 放行
   --keep-old-ssh-rules             保留已有的旧端口放行规则
   --allow PORT/tcp|PORT/udp        额外放行端口，可重复
@@ -208,6 +209,68 @@ write_managed_config() {
   rm -f -- "$temp"
 }
 
+valid_hostname() {
+  local label
+  local -a labels
+  [[ ${#1} -le 64 && $1 =~ ^[a-z0-9.-]+$ && $1 != *. && $1 != *..* ]] || return 1
+  [[ $1 != localhost && $1 != localhost.* && ! $1 =~ ^[0-9.]+$ ]] || return 1
+  IFS=. read -ra labels <<< "$1"
+  for label in "${labels[@]}"; do
+    [[ $label =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || return 1
+  done
+}
+
+set_vps_hostname() (
+  local name=$1 short=${1%%.*} backup path
+  local cloud_conf=/etc/cloud/cloud.cfg.d/99-vps-init-hostname.cfg
+  local -a files=(/etc/hosts /etc/hostname)
+  if [[ -d /etc/cloud/cloud.cfg.d ]]; then files+=("$cloud_conf"); fi
+  for path in "${files[@]}"; do
+    [[ ! -L $path && ( ! -e $path || -f $path ) ]] || die "无法安全修改 $path"
+  done
+  backup=$(mktemp -d)
+  trap 'rm -rf -- "$backup"' EXIT
+  for path in "${files[@]}"; do
+    if [[ -f $path ]]; then cp -a -- "$path" "$backup/${path##*/}"; fi
+  done
+  restore_hostname() {
+    local failed=no
+    for path in "${files[@]}"; do
+      if [[ -f $backup/${path##*/} ]]; then
+        cp -a -- "$backup/${path##*/}" "$path" || failed=yes
+      else
+        rm -f -- "$path" || failed=yes
+      fi
+    done
+    hostname "$old_hostname" || failed=yes
+    if [[ $failed == yes ]]; then
+      printf '主机名回滚未完成，备份保留在 %s\n' "$backup" >&2
+    else
+      rm -rf -- "$backup"
+    fi
+  }
+  trap 'restore_hostname' EXIT
+  awk -v name="$name" -v short="$short" '
+    $1 == "127.0.1.1" && /# vps-init-hostname$/ { next }
+    { print }
+    END {
+      printf "127.0.1.1\t%s", name
+      if (short != name) printf " %s", short
+      print " # vps-init-hostname"
+    }' /etc/hosts > "$backup/new-hosts"
+  cat "$backup/new-hosts" > /etc/hosts
+  if [[ -d /etc/cloud/cloud.cfg.d ]]; then
+    printf 'preserve_hostname: true\nhostname: "%s"\nfqdn: "%s"\n' "$short" "$name" |
+      write_managed_config "$cloud_conf" 644
+  fi
+  hostnamectl --static --transient set-hostname "$name"
+  [[ $(hostname) == "$name" && $(hostnamectl --static) == "$name" ]] ||
+    die '主机名验证失败，正在恢复原配置。'
+  getent hosts "$name" >/dev/null || die '主机名解析失败，正在恢复原配置。'
+  trap 'rm -rf -- "$backup"' EXIT
+  note "主机名已更新为 $name。"
+)
+
 configure_fail2ban() {
   local ports
   ports=$(IFS=,; printf '%s' "$*")
@@ -238,6 +301,9 @@ print_init_summary() {
     printf '  已卸载  %s\n' "${installed_persistent[*]}"
   fi
   if [[ -n ${fwupd_result:-} ]]; then printf '  固件服务  %s\n' "$fwupd_result"; fi
+  if [[ -n $new_hostname && $new_hostname != "$old_hostname" ]]; then
+    printf '  主机名  %s → %s\n' "$old_hostname" "$new_hostname"
+  fi
   printf '  系统    %s，%s\n' "$timezone_result" "$bbr_result"
   printf '  日志    journald 磁盘上限 %s，运行时上限 %s，Cron 日志已启用\n' "$system_max" "$runtime_max"
   if [[ $password_action == set ]]; then printf '  root    密码已更新\n'; fi
@@ -536,6 +602,7 @@ esac
 interactive_setup=no
 if [[ $# -eq 0 ]]; then interactive_setup=yes; fi
 port=
+new_hostname=
 retire_old_rules=auto
 swap_gib=
 swap_action=ask
@@ -554,6 +621,12 @@ extra_rules=()
 while (( $# )); do
   case $1 in
     --ssh-port) [[ $# -ge 2 ]] || die '需要端口号。'; port=$2; shift ;;
+    --hostname)
+      [[ $# -ge 2 ]] || die '需要主机名。'
+      new_hostname=${2,,}
+      valid_hostname "$new_hostname" || die '主机名无效，请使用合法的短主机名或完整域名。'
+      shift
+      ;;
     --remove-old-ssh-rules) retire_old_rules=yes ;;
     --keep-old-ssh-rules) retire_old_rules=no ;;
     --swap-gib) [[ $# -ge 2 ]] || die '需要 GiB 数。'; swap_gib=$2; swap_action=resize; shift ;;
@@ -609,7 +682,14 @@ for p in "${old_ports[@]}"; do
   check_listener "$p" || die "现有 SSH 端口 $p 与运行时监听不一致。"
 done
 note "检测到 SSH 当前端口：${old_ports[*]}（$mode 模式）。"
+old_hostname=$(hostname)
 if [[ $interactive_setup == yes ]]; then
+  while true; do
+    read -r -p "新主机名（当前 $old_hostname，回车保留）：" new_hostname || die '交互输入已结束。'
+    new_hostname=${new_hostname,,}
+    if [[ -z $new_hostname ]] || valid_hostname "$new_hostname"; then break; fi
+    printf '%s\n' '请输入有效的主机名，例如 web-01 或 web-01.example.com，最长 64 个字符。'
+  done
   if ask_yes '是否修改 SSH 端口？' yes; then
     read -r -p '输入新 SSH 端口（1–65535）：' port
     valid_port "$port" || die 'SSH 端口必须为 1–65535。'
@@ -731,6 +811,9 @@ if [[ $upgrade == yes ]]; then
   check_fwupd_after_upgrade
 fi
 
+if [[ -n $new_hostname && $new_hostname != "$old_hostname" ]]; then
+  set_vps_hostname "$new_hostname"
+fi
 if [[ $(timedatectl show -p Timezone --value) != Asia/Shanghai ]]; then
   timedatectl set-timezone Asia/Shanghai
   timezone_result='时区已设为 Asia/Shanghai'
