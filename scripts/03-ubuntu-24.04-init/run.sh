@@ -8,6 +8,7 @@ timer=vps-init-ssh-rollback
 managed=/etc/ssh/sshd_config.d/00-vps-init.conf
 socket_conf=/etc/systemd/system/ssh.socket.d/99-vps-init.conf
 main_config=/etc/ssh/sshd_config
+root_config=/etc/ssh/vps-init-root.conf
 fail2ban_config=/etc/fail2ban/jail.d/99-vps-init-sshd.local
 sshd=/usr/sbin/sshd
 die() { printf '错误：%s\n' "$*" >&2; exit 1; }
@@ -173,21 +174,48 @@ check_fwupd_after_upgrade() {
   fi
 }
 
+# A login shell started by sudo or su can drop SSH_CONNECTION.
+find_ssh_connection() {
+  local pid=$PPID connection=${SSH_CONNECTION:-}
+  while [[ -z $connection && $pid -gt 1 && -r /proc/$pid/environ ]]; do
+    connection=$(awk -v RS='\0' '/^SSH_CONNECTION=/ {sub(/^SSH_CONNECTION=/,""); print; exit}' "/proc/$pid/environ") || break
+    pid=$(awk '/^PPid:/ {print $2}' "/proc/$pid/status") || break
+  done
+  printf '%s' "$connection"
+}
+
+root_ssh_settings() {
+  local remote local_addr context=user=root
+  read -r remote _ local_addr _ <<< "${SSH_CONNECTION:-}"
+  if [[ -n $remote ]]; then
+    context+=",host=$remote,addr=$remote,laddr=$local_addr"
+  fi
+  context+=",lport=$1"
+  "$sshd" -T -C "$context"
+}
+
+password_allowed() {
+  grep -Fxq 'permitrootlogin yes' <<< "$1" &&
+    grep -Fxq 'passwordauthentication yes' <<< "$1" &&
+    grep -Eq '^authenticationmethods (any|([^ ]+ )*password( |$))' <<< "$1"
+}
+
 root_policy_matches() {
-  local settings
+  local settings target
   [[ $1 != keep ]] || return 0
-  settings=$("$sshd" -T -C user=root,host=localhost,addr=127.0.0.1) || return 1
-  case $1 in
-    password)
-      grep -Fxq 'permitrootlogin yes' <<< "$settings" &&
-        grep -Fxq 'passwordauthentication yes' <<< "$settings"
-      ;;
-    key-only)
-      grep -Eq '^permitrootlogin (prohibit-password|without-password)$' <<< "$settings" &&
-        grep -Fxq 'passwordauthentication no' <<< "$settings"
-      ;;
-    *) return 1 ;;
-  esac
+  for target in "${final_ports[@]}"; do
+    settings=$(root_ssh_settings "$target") || return 1
+    case $1 in
+      password)
+        password_allowed "$settings" || return 1
+        ;;
+      key-only)
+        grep -Eq '^permitrootlogin (prohibit-password|without-password)$' <<< "$settings" || return 1
+        grep -Fxq 'passwordauthentication no' <<< "$settings" || return 1
+        ;;
+      *) return 1 ;;
+    esac
+  done
 }
 
 write_managed_config() {
@@ -384,7 +412,7 @@ print_init_summary() {
   printf '  Cron      /var/log/cron.log\n'
   printf '  Swap      %s\n' "$swap_result"
   if [[ $password_action == set ]]; then printf '  root      密码已更新\n'; fi
-  if [[ $update_root_policy == yes ]]; then
+  if [[ $root_login != keep ]]; then
     if [[ $root_login == password ]]; then
       printf '  root      SSH 允许密码登录\n'
     else
@@ -441,16 +469,20 @@ configure_root_policy() (
   [[ $policy != keep ]] || return 0
   temp=$(mktemp)
   trap 'rm -f -- "$temp"' EXIT
-  sed '/^# BEGIN VPS-INIT ROOT$/,/^# END VPS-INIT ROOT$/d' "$main_config" > "$temp"
+  # Include the root-only Match before provider Match blocks. The separate
+  # file keeps subsequent global directives in sshd_config in global scope.
   {
-    printf '\n%s\n' '# BEGIN VPS-INIT ROOT' 'Match User root'
+    printf '%s\n' 'Match User root'
     if [[ $policy == password ]]; then
-      printf '%s\n' '    PermitRootLogin yes' '    PasswordAuthentication yes'
+      printf '%s\n' '    PermitRootLogin yes' '    PasswordAuthentication yes' '    AuthenticationMethods any'
     else
       printf '%s\n' '    PermitRootLogin prohibit-password' '    PasswordAuthentication no'
     fi
-    printf '%s\n' '# END VPS-INIT ROOT'
-  } >> "$temp"
+  } | write_managed_config "$root_config" 600
+  {
+    printf '%s\n' '# BEGIN VPS-INIT ROOT' "Include $root_config" '# END VPS-INIT ROOT'
+    sed '/^# BEGIN VPS-INIT ROOT$/,/^# END VPS-INIT ROOT$/d' "$main_config"
+  } > "$temp"
   cat "$temp" > "$main_config"
 )
 
@@ -625,6 +657,7 @@ change_swap() (
   swapon --show=NAME,TYPE,SIZE,USED,PRIO
 )
 
+SSH_CONNECTION=$(find_ssh_connection)
 case ${1:-} in
   --rollback) [[ $# -eq 1 ]] || die '参数有误。'; restore_ssh; exit ;;
   --apply-staged)
@@ -646,6 +679,7 @@ case ${1:-} in
     ;;
   --finalize)
     [[ $# -eq 1 && -f $state/ready && ${INVOCATION_ID:-} ]] || die '未发现待完成的切换。'
+    SSH_CONNECTION=$(<"$state/session")
     mapfile -t final_ports < "$state/final-ports"
     write_ports "${final_ports[@]}"
     reload_ssh
@@ -737,7 +771,7 @@ for entry in "${extra_rules[@]}"; do
     die "无效的防火墙规则：$entry"
 done
 [[ ! -e $state ]] || die "已有待确认的 SSH 切换。请运行 $state/runner.sh --confirm 或 --rollback。"
-[[ ! -L $managed && ! -L $socket_conf && ! -L $main_config ]] ||
+[[ ! -L $managed && ! -L $socket_conf && ! -L $main_config && ! -L $root_config ]] ||
   die '发现 SSH 配置符号链接。'
 [[ -x $sshd ]] || die '请先安装 openssh-server，并确认现有 SSH 可用。'
 ensure_sshd_runtime
@@ -827,9 +861,18 @@ if (( ${#installed_persistent[@]} )) && [[ $remove_persistent == no ]]; then
 fi
 select_swap
 root_status=$(passwd -S root | awk '{print $2}')
-printf 'root 密码状态：%s（P 有密码，L 锁定，NP 无密码）\n' "$root_status"
-"$sshd" -T -C user=root,host=localhost,addr=127.0.0.1 |
-  awk '$1 ~ /^(permitrootlogin|passwordauthentication|authenticationmethods)$/'
+case $root_status in
+  P) note 'root 已设置密码。' ;;
+  L) note 'root 密码已锁定。' ;;
+  *) note 'root 没有可用密码。' ;;
+esac
+current_settings=$(root_ssh_settings "${connection_port:-${old_ports[0]}}")
+if password_allowed "$current_settings"; then
+  printf '%s\n' 'SSH 配置允许 root 使用密码登录。'
+else
+  printf '%s\n' 'SSH 配置未允许 root 单独使用密码登录。'
+  awk '$1 ~ /^(permitrootlogin|passwordauthentication|authenticationmethods)$/' <<< "$current_settings"
+fi
 if [[ $root_login == ask ]]; then
   root_login=keep
   if [[ -t 0 ]] && ask_yes '启用 root SSH 密码登录？' yes; then
@@ -845,6 +888,7 @@ if [[ $root_login == password && $password_action == ask ]]; then
 fi
 if [[ $password_action == set ]]; then
   [[ -t 0 ]] || die '设置 root 密码需要交互式终端。'
+  note '请为 root 设置新密码，连续输入两次。'
   passwd root
   root_status=$(passwd -S root | awk '{print $2}')
   note 'root 密码已更新。'
@@ -1067,7 +1111,10 @@ if [[ $fail2ban == yes ]]; then
   backup_path "$fail2ban_config"
   touch "$state/update-fail2ban"
 fi
-[[ $update_root_policy == no ]] || backup_path "$main_config"
+if [[ $update_root_policy == yes ]]; then
+  backup_path "$main_config"
+  backup_path "$root_config"
+fi
 for path in /etc/default/ufw /etc/ufw/ufw.conf /etc/ufw/user.rules /etc/ufw/user6.rules; do
   backup_path "$path"
 done

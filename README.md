@@ -97,7 +97,15 @@ curl -4 -fsS --noproxy '*' --max-time 15 https://www.cloudflare.com/cdn-cgi/trac
 
 看到 `[Y/n]` 直接回车即同意，输入 `n` 可跳过该项。修改 SSH 端口、完整升级、清理无用依赖、安装 Fail2ban 和启用自动安全更新均默认同意。选择修改端口后需手动输入新端口，确认切换后默认清理旧端口的普通 TCP 放行。
 
-脚本会显示 root 密码状态和 SSH 登录策略。启用 root SSH 密码登录和更换已有 root 密码均默认同意，新密码需通过 `passwd` 手动输入两次。想保留已有密码可在更换提示时输入 `n`。选择保留当前登录策略时会跳过更换密码的询问。
+使用 `ubuntu` 等具备 sudo 权限的账号登录后，可直接执行上面的命令，也可先运行 `sudo -i` 或 `sudo su -`。脚本会分别检查 root 密码状态和 SSH 对 root 的认证要求。选择启用 root SSH 密码登录后，若密码已锁定或尚未设置，按提示输入两次新密码。已有密码时可选择更换，输入 `n` 保留原密码。
+
+密码登录选项允许 root 单独使用密码认证，包括原先要求密钥的情况。脚本通过 `Match User root` 限定范围，保留普通用户的认证方式。若需要保留现有 root 多因素认证，在启用提示时选 `n`。脚本保留 `AllowUsers`、`DenyUsers`、用户组及 PAM 等独立访问限制。
+
+验证 root 密码登录时，保留原会话，在第二个终端运行以下命令。替换为实际端口和地址，更改端口后按 03.3 确认。
+
+```bash
+ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password -p 18227 root@YOUR_VPS_IP
+```
 
 Swap 默认保持原样，额外放行端口可留空或用空格分隔，例如 `80/tcp 443/tcp`。卸载持久化 iptables 服务需要明确同意。普通用户通过 `sudo` 提权。
 
